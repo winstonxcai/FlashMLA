@@ -64,6 +64,7 @@ else:
     cxx_args = ["-O3", "-std=c++20", "-DNDEBUG", "-Wno-deprecated-declarations"]
 
 flashmla_sources = [
+    "csrc/kernels/sm90/remnant.cu",
     # API
     "csrc/api/api.cpp",
     "csrc/api/sparse_prefill.cpp",

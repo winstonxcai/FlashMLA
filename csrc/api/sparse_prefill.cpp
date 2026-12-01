@@ -5,6 +5,7 @@
 #include "kernels/params.h"
 
 #include "kernels/sm90/prefill/sparse/phase1.h"
+#include "kernels/sm90/prefill/sparse/fixed_width/phase1.h"
 #ifdef FLASHMLA_ENABLE_SM100
 #include "kernels/sm100/prefill/sparse/fwd/head128/phase1.h"
 #include "kernels/sm100/prefill/sparse/fwd/head64/phase1.h"
@@ -216,7 +217,7 @@ sparse_attn_prefill_impl(const at::Tensor &q, const at::Tensor &kv,
     if (is_sm90a) {
       if constexpr (FP4_PREFILL) {
         DISPATCH_BOOLEAN_FLAG(have_topk_length, HAVE_TOPK_LENGTH, [&]() {
-          sm90::prefill::sparse_fwd::run_fwd_phase1_kernel<
+          sm90::prefill::sparse_fwd::fixed_width::run_fwd_phase1_kernel<
               512, HAVE_TOPK_LENGTH, true>(params);
         });
       } else {

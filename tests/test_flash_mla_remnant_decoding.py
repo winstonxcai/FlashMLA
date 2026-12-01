@@ -4,30 +4,19 @@ Author: Winston Cai.
 """
 
 import dataclasses
-import importlib.util
 import json
 
 import pytest
 import torch
 
-try:
+# CPU-only checkouts can collect this module without pulling in the GPU
+# benchmark dependencies. On SM90, extension/import failures must fail the gate.
+on_sm90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+pytestmark = pytest.mark.skipif(not on_sm90, reason="An SM90 GPU is required")
+if on_sm90:
     import flash_mla
-except ImportError:
-    flash_mla = None
-
-from lib import (
-    make_remnant_case,
-    make_remnant_reference_case,
-    materialize_remnant_native,
-)
-import ref
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or flash_mla is None
-    or importlib.util.find_spec("flash_mla.cuda") is None,
-    reason="An H100 and the compiled FlashMLA extension are required",
-)
+    from lib import make_remnant_case, make_remnant_reference_case, materialize_remnant_native
+    import ref
 
 
 @dataclasses.dataclass(frozen=True)
@@ -378,3 +367,162 @@ def test_direct_decode_cuda_graph_replay(num_heads: int, batch: int):
     torch.testing.assert_close(second[0], native_second[0], atol=2.0e-2, rtol=2.0e-2)
     torch.testing.assert_close(second[1], native_second[1], atol=2.0e-2, rtol=2.0e-2)
     assert not torch.equal(first[0], second[0])
+
+
+@pytest.mark.parametrize("keep", range(64, 449, 64))
+@pytest.mark.parametrize("fp4", [False, True], ids=["c4", "v41"])
+def test_shared_cache_packed_store_and_attention(keep: int, fp4: bool):
+    # Exact ties in the two models retain opposite ends of the coordinate axis.
+    # Two identical keys and one zero SWA key give a 2/3 weight without a sink
+    # and 1/2 with a zero-logit sink. Invalid positions must not dilute either.
+    dev = torch.device("cuda")
+    device_kwargs = {"device": dev}
+    integer = {"device": dev, "dtype": torch.int32}
+    page_size = 4
+    slots = torch.tensor([1, 2**32 + 1, -1], dtype=torch.int64, **device_kwargs)
+    source = torch.ones(3, 512, **device_kwargs)
+    bitmap = scales = raw = freqs = None
+    expected = torch.zeros(512, dtype=torch.float32, **device_kwargs)
+    if fp4:
+        row_bytes = keep//2 + 96
+        page = torch.full((1, page_size*row_bytes + 48), 0xee, dtype=torch.uint8, **device_kwargs)
+        flash_mla.remnant_store_fp4(source.bfloat16(), slots, page, page_size, keep)
+        data_bytes = keep//2 + 64
+        stored = page[0, data_bytes:2*data_bytes]
+        assert stored[:keep//2].eq(0x77).all()
+        mask = stored[keep//2:].reshape(8, 8)
+        assert mask[:keep//64].eq(255).all() and mask[keep//64:].eq(0).all()
+        assert page[0, :data_bytes].eq(0xee).all()
+        assert page[0, 2*data_bytes:page_size*data_bytes].eq(0xee).all()
+        assert page[0, page_size*row_bytes:].eq(0xee).all()
+        ref_scale = torch.tensor(1/6, **device_kwargs).to(torch.float8_e4m3fn).float()
+        expected[:keep] = (6*ref_scale).bfloat16().float()
+        extra = page[:, :page_size*row_bytes].view(1, page_size, 1, row_bytes)
+    else:
+        extra = torch.full((1, page_size, keep), 0xee, dtype=torch.uint8, **device_kwargs)
+        bitmap = torch.zeros((1, page_size, 8), dtype=torch.uint64, **device_kwargs)
+        scales = torch.zeros_like(bitmap, dtype=torch.uint8)
+        # Cover padded prefill plans as well as 64-bit physical location bounds.
+        plan = torch.tensor([[4,0,0,0], [8,1,0,0], [-1,2,0,0]], **integer)
+        flash_mla.remnant_store_c4(
+            source, torch.ones(512, **device_kwargs), 1e-6, plan, slots,
+            False, extra, bitmap, scales,
+        )
+        mask = bitmap[0,1].view(torch.uint8).reshape(8, 8)
+        assert mask[:8-keep//64].eq(0).all() and mask[8-keep//64:].eq(255).all()
+        assert extra[0,0].eq(0xee).all() and extra[0,2:].eq(0xee).all()
+        norm = torch.rsqrt(torch.tensor(keep/512 + 1e-6, **device_kwargs)).bfloat16().float()
+        scale = 2**torch.ceil(torch.log2(norm/448))
+        fp8 = (norm/scale).to(torch.float8_e4m3fn)
+        assert extra[0,1].eq(fp8.view(torch.uint8)).all()
+        expected[-keep:] = (fp8.float()*scale).bfloat16().float()
+        freqs = torch.ones((8,32,2), **device_kwargs)
+        freqs[:,:,1] = 0
+    # Non-contiguous batch/query/head strides, per-query lengths, repeated
+    # and out-of-bounds physical indices plus a poisoned partial final query.
+    q = torch.zeros((2,3,4,512), dtype=torch.bfloat16, **device_kwargs)[:,::2,::2]
+    swa = torch.zeros((1,page_size,1,584), dtype=torch.uint8, **device_kwargs)
+    swa_ids = torch.zeros((2,4,1), **integer)[:,::2]
+    ids = torch.tensor([1,-1,1,2**31-1,1], **integer).expand(2,2,-1)
+    lengths = torch.tensor([[4, 0],[3, 2]], **integer)
+    if not fp4:
+        raw = torch.tensor([0,0,0,0,2**31-1], **integer).expand_as(ids)
+        # The last selected physical row exists but its RoPE position overflows
+        # a 32-bit multiply. It must produce neither a load nor softmax weight.
+        lengths[0,0] = 5
+    sink = torch.tensor([float("-inf"), 0], **device_kwargs)
+    out, lse = flash_mla.remnant_attention(
+        q, swa, swa_ids, None, ids, lengths, extra, bitmap, scales, raw, freqs, sink, 0.125, keep
+    )
+    count = torch.tensor([[2,0],[2,1]], **device_kwargs, dtype=torch.float32)
+    reference = count[:,:,None,None] * expected[None,None,None,:] / (
+        count[:,:,None,None] + torch.tensor([1,2], **device_kwargs)[None,None,:,None]
+    )
+    torch.testing.assert_close(out, reference.bfloat16(), atol=0, rtol=0)
+    torch.testing.assert_close(lse, (count+1).log()[:,None,:].expand_as(lse))
+
+    empty_out, empty_lse = flash_mla.remnant_attention(
+        q, swa, swa_ids, torch.zeros_like(lengths), ids, torch.zeros_like(lengths),
+        extra, bitmap, scales, raw, freqs, sink, 0.125, keep,
+    )
+    assert empty_out.eq(0).all() and torch.isposinf(empty_lse).all()
+
+
+def test_shared_cache_changing_input_replay_on_stream():
+    case = make_remnant_case(64, 65, batch=2)
+
+    def run():
+        return flash_mla.remnant_attention(
+            case.q, case.swa_cache, case.swa_indices, case.swa_length,
+            case.packed_indices, case.extra_length, *case.packed_buffers,
+            case.raw_indices, case.freqs, case.sink, case.sm_scale, 256,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out, lse = run()
+        for step in range(2):
+            if step:
+                case.q.neg_()
+                case.raw_indices.copy_(case.raw_indices.roll(-1, -1))
+                case.packed_indices.copy_(case.packed_indices.roll(-1, -1))
+                case.extra_length.sub_(17)
+                materialize_remnant_native(case)
+            graph.replay()
+            params, data = make_remnant_reference_case(case)
+            expected, expected_lse = ref.ref_sparse_attn_decode(params, data)
+            torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(lse, expected_lse, rtol=2e-2, atol=2e-2)
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+def test_shared_cache_v41_post_rope_against_dense_reference():
+    torch.manual_seed(223)
+    device = torch.device("cuda")
+    keep, size = 192, 8
+    x = torch.randn((4, 512), device=device, dtype=torch.bfloat16)
+    phase = torch.linspace(-1, 2, 128, device=device).view(4, 32)
+    frequency = torch.stack((phase.cos(), phase.sin()), dim=-1)
+    loc = torch.arange(1, 5, dtype=torch.int32, device=device)
+    width = keep//2 + 96
+    page = torch.zeros((1, size*width), device=device, dtype=torch.uint8)
+    flash_mla.remnant_store_fp4(x, loc, page, size, keep, frequency)
+
+    # Independent E2M1 quantization: enumerate neighbors and choose even at exact
+    # midpoints. Rank retained coordinates using the reconstructed magnitudes.
+    dense = x.float()
+    re, im = dense[:, 448::2], dense[:, 449::2]
+    cos, sin = frequency.unbind(-1)
+    rotated = torch.stack((re*cos - im*sin, re*sin + im*cos), dim=-1)
+    dense[:,448:] = rotated.flatten(1).bfloat16().float()
+    scale = (dense.reshape(4,32,16).abs().amax(-1)*(1/6)).clamp(2**-9, 448)
+    scale = scale.to(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+    magnitudes = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6], device=device)
+    distances = ((dense/scale).abs()[:,:,None] - magnitudes).abs()
+    # Break exact ties in favor of the even code, independent of distance.
+    priority = torch.tensor([0,2,4,6,1,3,5,7], device=device)
+    neighbors = priority[distances.index_select(-1, priority).argmin(-1)]
+    values = (dense.sign() * magnitudes[neighbors] * scale).bfloat16().float()
+    chosen = values.abs().argsort(dim=-1, descending=True, stable=True)[:,:keep]
+    values = torch.zeros_like(values).scatter_(1, chosen, values.gather(1, chosen))
+    q = torch.randn((1,2,3,512), dtype=torch.bfloat16, device=device)
+    ids = torch.tensor([[[1,2,2,4], [3,4,-2,2]]], device=device, dtype=torch.int32)
+    lengths = torch.tensor([[4,3]], device=device, dtype=torch.int32)
+    swa = torch.zeros((1,size,1,584), dtype=torch.uint8, device=device)
+    swa_ids = torch.full((1,2,1), -1, dtype=torch.int32, device=device)
+    sink = torch.linspace(-1, 1, 3, device=device)
+    out, lse = flash_mla.remnant_attention(
+        q, swa, swa_ids, None, ids, lengths, page.view(1,size,1,width), None,
+        None, None, None, sink, 512**-.5, keep,
+    )
+    for i, valid in enumerate(([0,1,1,3], [2,3])):
+        keys = values[valid]
+        scores = (q[0,i].float() @ keys.T) * (512**-.5)
+        expected_lse = scores.logsumexp(-1)
+        prob = torch.softmax(torch.cat((scores, sink[:,None]), dim=1), dim=-1)[:,:-1]
+        torch.testing.assert_close(lse[0,:,i], expected_lse, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(out[0,i], (prob @ keys).bfloat16(), atol=2e-2, rtol=2e-2)

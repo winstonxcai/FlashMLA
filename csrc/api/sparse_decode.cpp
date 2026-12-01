@@ -4,6 +4,7 @@
 #include "kernels/params.h"
 
 #include "kernels/sm90/decode/sparse/splitkv_mla.h"
+#include "kernels/sm90/decode/sparse/fixed_width/splitkv_mla.h"
 #ifdef FLASHMLA_ENABLE_SM100
 #include "kernels/sm100/decode/sparse/head64/kernel.h"
 #include "kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/phase1.h"
@@ -108,7 +109,7 @@ protected:
   void run_(const SparseAttnDecodeParams &params,
             const std::vector<FeatureT> &) override {
     DISPATCH_NUM_HEADS(params.h_q, NUM_HEADS, [&]() {
-      sm90::decode::sparse::run_flash_splitkv_mla_fp8_sparse_kernel<
+      sm90::decode::sparse::fixed_width::run_flash_splitkv_mla_fp8_sparse_kernel<
           ModelType::V4, NUM_HEADS, false, FP4_MODE>(params);
     });
   }
@@ -138,7 +139,7 @@ public:
 protected:
     void run_(const SparseAttnDecodeParams &params, const std::vector<FeatureT> &required_features) override {
         DISPATCH_NUM_HEADS(params.h_q, NUM_HEADS, [&]() {
-            sm90::decode::sparse::run_flash_splitkv_mla_fp8_sparse_kernel<
+            sm90::decode::sparse::fixed_width::run_flash_splitkv_mla_fp8_sparse_kernel<
                 ModelType::V4, NUM_HEADS, true>(params);
         });
     }
