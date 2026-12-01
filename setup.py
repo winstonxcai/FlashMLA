@@ -64,8 +64,10 @@ else:
     cxx_args = ["-O3", "-std=c++20", "-DNDEBUG", "-Wno-deprecated-declarations"]
 
 flashmla_sources = [
+    "csrc/kernels/sm90/remnant.cu",
     # API
     "csrc/api/api.cpp",
+    "csrc/api/remnant.cpp",
     "csrc/api/sparse_prefill.cpp",
     "csrc/api/sparse_decode.cpp",
     "csrc/api/dense_fwd.cpp",
@@ -79,8 +81,8 @@ flashmla_sources = [
     "csrc/kernels/sm90/decode/dense/instantiations/fp16.cu",
     "csrc/kernels/sm90/decode/dense/instantiations/bf16.cu",
     # sm90 sparse decode
-    "csrc/kernels/sm90/decode/sparse/instantiations/v41_fp4_native_h64.cu",
-    "csrc/kernels/sm90/decode/sparse/instantiations/v41_fp4_native_h128.cu",
+    "csrc/kernels/sm90/decode/sparse/instantiations/v41_fp4_unpruned_h64.cu",
+    "csrc/kernels/sm90/decode/sparse/instantiations/v41_fp4_unpruned_h128.cu",
     "csrc/kernels/sm90/decode/sparse/instantiations/v41_fp4_packed_h64.cu",
     "csrc/kernels/sm90/decode/sparse/instantiations/v41_fp4_packed_h128.cu",
     "csrc/kernels/sm90/decode/sparse/instantiations/v4_persistent_h64.cu",

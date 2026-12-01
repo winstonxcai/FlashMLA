@@ -1,33 +1,31 @@
-"""Direct Remnant decode parity and CUDA graph coverage.
+"""Remnant decode parity and CUDA graph coverage.
 
 Author: Winston Cai.
 """
 
 import dataclasses
-import importlib.util
 import json
+import os
 
 import pytest
 import torch
 
-try:
-    import flash_mla
-except ImportError:
-    flash_mla = None
-
-from lib import (
-    make_remnant_case,
-    make_remnant_reference_case,
-    materialize_remnant_native,
-)
-import ref
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or flash_mla is None
-    or importlib.util.find_spec("flash_mla.cuda") is None,
-    reason="An H100 and the compiled FlashMLA extension are required",
-)
+# CPU-only checkouts can collect this module without pulling in the GPU
+# benchmark dependencies. On SM90, extension/import failures must fail the gate.
+on_sm90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+pytestmark = pytest.mark.skipif(not on_sm90, reason="An SM90 GPU is required")
+USE_SGL_KERNEL = os.environ.get("REMNANT_TEST_SGL_KERNEL") == "1"
+if on_sm90:
+    if USE_SGL_KERNEL:
+        from sgl_kernel import flash_mla
+    else:
+        import flash_mla
+    from lib import (
+        make_remnant_case,
+        make_remnant_reference_case,
+        materialize_reconstructed_reference,
+    )
+    import ref
 
 
 @dataclasses.dataclass(frozen=True)
@@ -47,43 +45,38 @@ def gen_testcase() -> list[RemnantTestParam]:
     ]
 
 
-def _run_native(case, *, metadata=None):
-    meta = metadata if metadata is not None else flash_mla.get_mla_metadata()[0]
+def _run_sparse_decode(case, metadata, **history):
     return flash_mla.flash_mla_with_kvcache(
-        case.q,
-        case.swa_cache,
-        None,
-        None,
-        512,
-        meta,
-        None,
-        case.sm_scale,
-        False,
-        True,
-        case.swa_indices,
-        case.sink,
-        case.native_cache,
-        case.native_indices,
-        case.swa_length,
-        case.extra_length,
+        case.q, case.swa_cache, block_table=None, cache_seqlens=None,
+        head_dim_v=512, tile_scheduler_metadata=metadata,
+        softmax_scale=case.sm_scale, is_fp8_kvcache=True,
+        indices=case.swa_indices, attn_sink=case.sink,
+        topk_length=case.swa_length, extra_topk_length=case.extra_length,
+        **history,
+    )
+
+
+def _run_reconstructed_reference(case, *, metadata=None):
+    meta = metadata if metadata is not None else flash_mla.get_mla_metadata()[0]
+    return _run_sparse_decode(
+        case, meta, extra_k_cache=case.reference_cache,
+        extra_indices_in_kvcache=case.reference_indices,
     )
 
 
 def _run_remnant(case, *, metadata=None):
     meta = metadata if metadata is not None else flash_mla.get_mla_metadata()[0]
+    if USE_SGL_KERNEL:
+        return _run_sparse_decode(
+            case, meta, extra_indices_in_kvcache=case.packed_indices,
+            remnant_buffers=case.packed_buffers, remnant_raw_indices=case.raw_indices,
+            remnant_freqs=case.freqs,
+        )
     return flash_mla.flash_mla_with_remnant_kvcache(
-        case.q,
-        case.swa_cache,
-        case.swa_indices,
-        case.packed_buffers,
-        case.raw_indices,
-        case.freqs,
-        meta,
-        topk_length=case.swa_length,
-        extra_topk_length=case.extra_length,
-        attn_sink=case.sink,
-        sm_scale=case.sm_scale,
-        extra_indices_in_kvcache=case.packed_indices,
+        case.q, case.swa_cache, case.swa_indices, case.packed_buffers,
+        case.raw_indices, case.freqs, meta, topk_length=case.swa_length,
+        extra_topk_length=case.extra_length, attn_sink=case.sink,
+        sm_scale=case.sm_scale, extra_indices_in_kvcache=case.packed_indices,
     )
 
 
@@ -120,7 +113,7 @@ def _install_bitmap_edge_patterns(case):
     packed_bitmap = (packed_bits * shifts.view(1, 1, 64)).sum(-1).view(torch.uint64)
     bitmaps.copy_(packed_bitmap.reshape_as(bitmaps))
     scales.fill_(127)
-    materialize_remnant_native(case)
+    materialize_reconstructed_reference(case)
 
 
 @pytest.mark.parametrize(
@@ -128,54 +121,122 @@ def _install_bitmap_edge_patterns(case):
     gen_testcase(),
     ids=lambda params: f"H{params.num_heads}-B{params.batch}-K{params.topk_length}",
 )
-def test_direct_decode_matches_native(params: RemnantTestParam):
+def test_remnant_decode_matches_reconstructed_reference(params: RemnantTestParam):
     case = make_remnant_case(params.num_heads, params.topk_length, batch=params.batch)
     # The public [page, token, 1, 584] view has a synthetic row width; the
     # decoder addresses the physical 576-byte data rows plus the page scale
-    # tail. Inspect the backing page bytes for the native-code check.
-    native_code_bytes = case.native_storage[:, : 64 * 576].view(-1, 64, 576)[..., :448]
+    # tail. Inspect the backing page bytes for the reconstructed FP8 code check.
+    reference_code_bytes = case.reference_storage[:, : 64 * 576].view(-1, 64, 576)[..., :448]
     packed_code_bytes = case.packed_buffers[0]
     # E4M3FN reserves both sign variants of exponent=15, mantissa=7 for NaN.
-    native_nan_codes = ((native_code_bytes & 0x7F) == 0x7F).sum().item()
+    reference_nan_codes = ((reference_code_bytes & 0x7F) == 0x7F).sum().item()
     packed_nan_codes = ((packed_code_bytes & 0x7F) == 0x7F).sum().item()
     assert (
-        native_nan_codes == 0
-    ), f"Native cache contains {native_nan_codes} NaN FP8 codes"
+        reference_nan_codes == 0
+    ), f"Reconstructed reference contains {reference_nan_codes} NaN FP8 codes"
     assert (
         packed_nan_codes == 0
     ), f"Packed cache contains {packed_nan_codes} NaN FP8 codes"
-    native_out, native_lse = _run_native(case)
-    direct_out, direct_lse = _run_remnant(case)
-    assert torch.isfinite(native_out).all(), "Native reference output is non-finite"
-    assert torch.isfinite(native_lse).all(), "Native reference LSE is non-finite"
-    assert torch.isfinite(direct_out).all(), "Direct Remnant output is non-finite"
-    assert torch.isfinite(direct_lse).all(), "Direct Remnant LSE is non-finite"
-    torch.testing.assert_close(direct_out, native_out, atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(direct_lse, native_lse, atol=2.0e-2, rtol=2.0e-2)
+    reference_out, reference_lse = _run_reconstructed_reference(case)
+    remnant_out, remnant_lse = _run_remnant(case)
+    assert torch.isfinite(reference_out).all(), "Reconstructed reference output is non-finite"
+    assert torch.isfinite(reference_lse).all(), "Reconstructed reference LSE is non-finite"
+    assert torch.isfinite(remnant_out).all(), "Remnant output is non-finite"
+    assert torch.isfinite(remnant_lse).all(), "Remnant LSE is non-finite"
+    torch.testing.assert_close(remnant_out, reference_out, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(remnant_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
     reference_params, reference_case = make_remnant_reference_case(case)
-    reference_out, reference_lse = ref.ref_sparse_attn_decode(
+    torch_out, torch_lse = ref.ref_sparse_attn_decode(
         reference_params, reference_case
     )
-    torch.testing.assert_close(native_out, reference_out, atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(native_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(reference_out, torch_out, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(reference_lse, torch_lse, atol=2.0e-2, rtol=2.0e-2)
 
 
 @pytest.mark.parametrize("num_heads", [64, 128], ids=lambda heads: f"H{heads}")
-def test_direct_decode_mixed_lengths_and_poisoned_padding(num_heads: int):
+def test_remnant_decode_mixed_lengths_and_poisoned_padding(num_heads: int):
     case = make_remnant_case(num_heads, 512, batch=8)
     lengths = torch.tensor(
         [0, 1, 63, 64, 65, 317, 511, 512], device="cuda", dtype=torch.int32
     )
     case.extra_length.copy_(lengths)
-    # Native was materialized before poisoning. Both paths must ignore every
+    # The reference was reconstructed before poisoning. Both paths must ignore every
     # selection at or beyond the per-request length.
     for request, length in enumerate(lengths.tolist()):
         case.packed_indices[request, :, length:] = torch.iinfo(torch.int32).max
         case.raw_indices[request, :, length:] = -1
-    native_out, native_lse = _run_native(case)
-    direct_out, direct_lse = _run_remnant(case)
-    torch.testing.assert_close(direct_out, native_out, atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(direct_lse, native_lse, atol=2.0e-2, rtol=2.0e-2)
+    reference_out, reference_lse = _run_reconstructed_reference(case)
+    remnant_out, remnant_lse = _run_remnant(case)
+    torch.testing.assert_close(remnant_out, reference_out, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(remnant_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
+
+
+@pytest.mark.parametrize("num_heads", [64, 128], ids=lambda heads: f"H{heads}")
+def test_fixed_width_c4_partial_indices_and_invalid_rows(num_heads: int):
+    """One real row in the last tile, an odd batch stride and invalid live IDs."""
+    width = 65
+    case = make_remnant_case(num_heads, width, batch=2)
+    case.q.zero_()
+    case.swa_length.zero_()
+    case.sink.fill_(float("-inf"))
+    # A true width of 65 exposes reads beyond the last allocation to memcheck.
+    case.packed_indices = case.packed_indices[..., :width].contiguous()
+    case.raw_indices = case.raw_indices[..., :width].contiguous()
+    # The stock control has pre-reconstructed rows and an independently padded
+    # index tensor. Retain the same two valid selections (including column 64).
+    invalid = slice(1, 64)
+    case.reference_indices[..., invalid] = -1
+    slots = case.packed_buffers[0].numel() // 256
+    case.packed_indices[..., invalid] = slots
+    case.packed_indices[..., 1] = -2
+    case.packed_indices[..., 2:5] = 0
+    case.raw_indices[..., 2] = -1
+    case.raw_indices[..., 3] = (case.freqs.numel() // 64 + 3) // 4
+    case.raw_indices[..., 4] = torch.iinfo(torch.int32).max
+    # Column 64 is physically present in both rows but only live in request 0.
+    case.extra_length[1] = 64
+    expected, _ = _run_reconstructed_reference(case)
+    # No dummy SWA page. Every SWA lane still participates in the tile barriers.
+    case.swa_cache = case.swa_cache[:0]
+    out, lse = _run_remnant(case)
+    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+    counts = torch.tensor([2, 1], device=lse.device, dtype=lse.dtype)
+    torch.testing.assert_close(lse, counts.log().view(2, 1, 1).expand_as(lse))
+
+
+def _copy_at_byte_offset(tensor, offset, page_gap=0):
+    """Keep page bytes exact, including when a uint64 view starts at an odd address."""
+    pages = tensor.shape[0]
+    page_bytes = tensor[0].numel() * tensor.element_size()
+    stride = page_bytes + page_gap
+    storage = torch.empty(offset + pages * stride, device=tensor.device, dtype=torch.uint8)
+    raw = storage[offset:].as_strided((pages, page_bytes), (stride, 1))
+    contiguous = tensor.contiguous()
+    raw.copy_(contiguous.view(torch.uint8).reshape(pages, page_bytes))
+    assert stride % tensor.element_size() == 0
+    typed_strides = (stride // tensor.element_size(), *contiguous.stride()[1:])
+    return tensor.new_empty(0).set_(
+        storage.untyped_storage()[offset:], 0, tensor.shape, typed_strides
+    )
+
+
+@pytest.mark.parametrize("num_heads", [64, 128], ids=lambda heads: f"H{heads}")
+def test_fixed_width_c4_misaligned_pages_and_planes(num_heads: int):
+    case = make_remnant_case(num_heads, 65, batch=2)
+    expected, expected_lse = _run_reconstructed_reference(case)
+    original_swa = case.swa_cache
+    assert original_swa.shape[0] >= 2
+    case.packed_buffers = tuple(
+        _copy_at_byte_offset(plane, offset)
+        for plane, offset in zip(case.packed_buffers, (3, 5, 7))
+    )
+    # First an aligned SWA base with an unaligned second page, then an odd
+    # base. The normalizer, all payload bytes, bitmaps and scales must agree.
+    for offset in (0, 3):
+        case.swa_cache = _copy_at_byte_offset(original_swa, offset, page_gap=1)
+        out, lse = _run_remnant(case)
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(lse, expected_lse, atol=2e-2, rtol=2e-2)
 
 
 def _bitmap_attention_references(q, kv, invalid, sink, sm_scale, metadata, tile):
@@ -246,25 +307,23 @@ def _bitmap_attention_references(q, kv, invalid, sink, sm_scale, metadata, tile)
 
 
 @pytest.mark.parametrize("num_heads", [64, 128], ids=lambda heads: f"H{heads}")
-def test_direct_decode_bitmap_expansion_edge_patterns(num_heads: int, record_property):
+def test_remnant_decode_bitmap_expansion_edge_patterns(num_heads: int, record_property):
     case = make_remnant_case(num_heads, 512, batch=8)
     _install_bitmap_edge_patterns(case)
-    native_metadata = flash_mla.get_mla_metadata()[0]
-    direct_metadata = flash_mla.get_mla_metadata()[0]
-    native_out, native_lse = _run_native(case, metadata=native_metadata)
-    direct_out, direct_lse = _run_remnant(case, metadata=direct_metadata)
-    for value in (native_out, native_lse, direct_out, direct_lse):
+    reference_metadata = flash_mla.get_mla_metadata()[0]
+    remnant_metadata = flash_mla.get_mla_metadata()[0]
+    reference_out, reference_lse = _run_reconstructed_reference(case, metadata=reference_metadata)
+    remnant_out, remnant_lse = _run_remnant(case, metadata=remnant_metadata)
+    for value in (reference_out, reference_lse, remnant_out, remnant_lse):
         assert torch.isfinite(value).all()
-    torch.testing.assert_close(direct_out, native_out, atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(direct_lse, native_lse, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(remnant_out, reference_out, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(remnant_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
 
     reference_params, reference_case = make_remnant_reference_case(case)
-    reference_out, reference_lse = ref.ref_sparse_attn_decode(
-        reference_params, reference_case
-    )
+    torch_out, torch_lse = ref.ref_sparse_attn_decode(reference_params, reference_case)
     # The LSE contract and ordinary FP32-reference checks remain unchanged.
-    torch.testing.assert_close(native_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(direct_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(reference_lse, torch_lse, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(remnant_lse, torch_lse, atol=2.0e-2, rtol=2.0e-2)
     kvs, masks = [], []
     for scope in (reference_case.kv_scope, reference_case.extra_kv_scope):
         indices = scope.indices_in_kvcache
@@ -289,8 +348,8 @@ def test_direct_decode_bitmap_expansion_edge_patterns(num_heads: int, record_pro
     inherited_location = (2, 63, 497) if num_heads == 64 else (3, 46, 464)
     diagnostics = {"heads": num_heads, "modes": {}}
     for mode, actual, metadata, tile in (
-        ("native", native_out, native_metadata, 64),
-        ("direct", direct_out, direct_metadata, 32 if num_heads == 64 else 64),
+        ("reconstructed_reference", reference_out, reference_metadata, 64),
+        ("remnant", remnant_out, remnant_metadata, 32 if num_heads == 64 else 64),
     ):
         references = _bitmap_attention_references(
             case.q.cpu().squeeze(1),
@@ -301,7 +360,7 @@ def test_direct_decode_bitmap_expansion_edge_patterns(num_heads: int, record_pro
             metadata.tile_scheduler_metadata.cpu(),
             tile,
         )
-        references["original_gpu_fp32"] = reference_out.cpu().squeeze(1)
+        references["original_gpu_fp32"] = torch_out.cpu().squeeze(1)
         actual_cpu = actual.cpu().squeeze(1)
         torch.testing.assert_close(
             actual_cpu,
@@ -334,7 +393,7 @@ def test_direct_decode_bitmap_expansion_edge_patterns(num_heads: int, record_pro
 
 @pytest.mark.parametrize("num_heads", [64, 128], ids=lambda heads: f"H{heads}")
 @pytest.mark.parametrize("batch", [8, 16, 32], ids=lambda batch: f"B{batch}")
-def test_direct_decode_cuda_graph_replay(num_heads: int, batch: int):
+def test_remnant_decode_cuda_graph_replay(num_heads: int, batch: int):
     case = make_remnant_case(num_heads, 512, batch=batch)
     meta = flash_mla.get_mla_metadata()[0]
     for _ in range(3):
@@ -342,26 +401,13 @@ def test_direct_decode_cuda_graph_replay(num_heads: int, batch: int):
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = flash_mla.flash_mla_with_remnant_kvcache(
-            case.q,
-            case.swa_cache,
-            case.swa_indices,
-            case.packed_buffers,
-            case.raw_indices,
-            case.freqs,
-            meta,
-            topk_length=case.swa_length,
-            extra_topk_length=case.extra_length,
-            attn_sink=case.sink,
-            sm_scale=case.sm_scale,
-            extra_indices_in_kvcache=case.packed_indices,
-        )
+        captured = _run_remnant(case, metadata=meta)
     graph.replay()
     torch.cuda.synchronize()
     first = tuple(value.clone() for value in captured)
-    native_first = _run_native(case)
-    torch.testing.assert_close(first[0], native_first[0], atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(first[1], native_first[1], atol=2.0e-2, rtol=2.0e-2)
+    reference_first = _run_reconstructed_reference(case)
+    torch.testing.assert_close(first[0], reference_first[0], atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(first[1], reference_first[1], atol=2.0e-2, rtol=2.0e-2)
 
     # Inputs must remain live after capture.  This catches a graph that only
     # proves replay of an unchanged buffer rather than replay correctness.
@@ -370,11 +416,219 @@ def test_direct_decode_cuda_graph_replay(num_heads: int, batch: int):
     case.packed_indices.copy_(case.packed_indices.roll(1, dims=-1))
     case.raw_indices.copy_(case.raw_indices.roll(1, dims=-1))
     case.extra_length.sub_(13)
-    materialize_remnant_native(case)
+    materialize_reconstructed_reference(case)
     graph.replay()
     torch.cuda.synchronize()
     second = tuple(value.clone() for value in captured)
-    native_second = _run_native(case)
-    torch.testing.assert_close(second[0], native_second[0], atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(second[1], native_second[1], atol=2.0e-2, rtol=2.0e-2)
+    reference_second = _run_reconstructed_reference(case)
+    torch.testing.assert_close(second[0], reference_second[0], atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(second[1], reference_second[1], atol=2.0e-2, rtol=2.0e-2)
     assert not torch.equal(first[0], second[0])
+
+
+@pytest.mark.parametrize("keep", range(64, 449, 64))
+@pytest.mark.parametrize("fp4", [False, True], ids=["c4", "v41"])
+def test_shared_cache_packed_store_and_attention(keep: int, fp4: bool):
+    # Exact ties in the two models retain opposite ends of the coordinate axis.
+    # Two identical keys and one zero SWA key give a 2/3 weight without a sink
+    # and 1/2 with a zero-logit sink. Invalid positions must not dilute either.
+    dev = torch.device("cuda")
+    device_kwargs = {"device": dev}
+    integer = {"device": dev, "dtype": torch.int32}
+    page_size = 4
+    slots = torch.tensor([1, 2**32 + 1, -1], dtype=torch.int64, **device_kwargs)
+    source = torch.ones(3, 512, **device_kwargs)
+    bitmap = scales = raw = freqs = None
+    expected = torch.zeros(512, dtype=torch.float32, **device_kwargs)
+    if fp4:
+        row_bytes = keep//2 + 96
+        page = torch.full((1, page_size*row_bytes + 48), 0xee, dtype=torch.uint8, **device_kwargs)
+        flash_mla.remnant_store_fp4(source.bfloat16(), slots, page, page_size, keep)
+        data_bytes = keep//2 + 64
+        stored = page[0, data_bytes:2*data_bytes]
+        assert stored[:keep//2].eq(0x77).all()
+        mask = stored[keep//2:].reshape(8, 8)
+        assert mask[:keep//64].eq(255).all() and mask[keep//64:].eq(0).all()
+        assert page[0, :data_bytes].eq(0xee).all()
+        assert page[0, 2*data_bytes:page_size*data_bytes].eq(0xee).all()
+        assert page[0, page_size*row_bytes:].eq(0xee).all()
+        ref_scale = torch.tensor(1/6, **device_kwargs).to(torch.float8_e4m3fn).float()
+        expected[:keep] = (6*ref_scale).bfloat16().float()
+        extra = page[:, :page_size*row_bytes].view(1, page_size, 1, row_bytes)
+    else:
+        extra = torch.full((1, page_size, keep), 0xee, dtype=torch.uint8, **device_kwargs)
+        bitmap = torch.zeros((1, page_size, 8), dtype=torch.uint64, **device_kwargs)
+        scales = torch.zeros_like(bitmap, dtype=torch.uint8)
+        # Cover padded prefill plans as well as 64-bit physical location bounds.
+        plan = torch.tensor([[4,0,0,0], [8,1,0,0], [-1,2,0,0]], **integer)
+        args = (source, torch.ones(512, **device_kwargs), 1e-6, plan, slots, False)
+        planes = (extra, bitmap, scales)
+        if USE_SGL_KERNEL:
+            flash_mla.remnant_store_c4(*args, planes)
+        else:
+            flash_mla.remnant_store_c4(*args, *planes)
+        mask = bitmap[0,1].view(torch.uint8).reshape(8, 8)
+        assert mask[:8-keep//64].eq(0).all() and mask[8-keep//64:].eq(255).all()
+        assert extra[0,0].eq(0xee).all() and extra[0,2:].eq(0xee).all()
+        norm = torch.rsqrt(torch.tensor(keep/512 + 1e-6, **device_kwargs)).bfloat16().float()
+        scale = 2**torch.ceil(torch.log2(norm/448))
+        fp8 = (norm/scale).to(torch.float8_e4m3fn)
+        assert extra[0,1].eq(fp8.view(torch.uint8)).all()
+        expected[-keep:] = (fp8.float()*scale).bfloat16().float()
+        freqs = torch.ones((8,32,2), **device_kwargs)
+        freqs[:,:,1] = 0
+    # Non-contiguous batch/query/head strides, per-query lengths, repeated
+    # and out-of-bounds physical indices plus a poisoned partial final query.
+    q = torch.zeros((2,3,4,512), dtype=torch.bfloat16, **device_kwargs)[:,::2,::2]
+    swa = torch.zeros((1,page_size,1,584), dtype=torch.uint8, **device_kwargs)
+    swa_ids = torch.zeros((2,4,1), **integer)[:,::2]
+    ids = torch.tensor([1,-1,1,2**31-1,1], **integer).expand(2,2,-1)
+    lengths = torch.tensor([[4, 0],[3, 2]], **integer)
+    if not fp4:
+        raw = torch.tensor([0,0,0,0,2**31-1], **integer).expand_as(ids)
+        # The last selected physical row exists but its RoPE position overflows
+        # a 32-bit multiply. It must produce neither a load nor softmax weight.
+        lengths[0,0] = 5
+    sink = torch.tensor([float("-inf"), 0], **device_kwargs)
+    out, lse = flash_mla.remnant_attention(
+        q, swa, swa_ids, None, ids, lengths, extra, bitmap, scales, raw, freqs, sink, 0.125, keep
+    )
+    count = torch.tensor([[2,0],[2,1]], **device_kwargs, dtype=torch.float32)
+    reference = count[:,:,None,None] * expected[None,None,None,:] / (
+        count[:,:,None,None] + torch.tensor([1,2], **device_kwargs)[None,None,:,None]
+    )
+    torch.testing.assert_close(out, reference.bfloat16(), atol=0, rtol=0)
+    torch.testing.assert_close(lse, (count+1).log()[:,None,:].expand_as(lse))
+
+    empty_out, empty_lse = flash_mla.remnant_attention(
+        q, swa, swa_ids, torch.zeros_like(lengths), ids, torch.zeros_like(lengths),
+        extra, bitmap, scales, raw, freqs, sink, 0.125, keep,
+    )
+    assert empty_out.eq(0).all() and torch.isposinf(empty_lse).all()
+
+
+def test_shared_cache_changing_input_replay_on_stream():
+    case = make_remnant_case(64, 65, batch=2)
+
+    def run():
+        return flash_mla.remnant_attention(
+            case.q, case.swa_cache, case.swa_indices, case.swa_length,
+            case.packed_indices, case.extra_length, *case.packed_buffers,
+            case.raw_indices, case.freqs, case.sink, case.sm_scale, 256,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out, lse = run()
+        for step in range(2):
+            if step:
+                case.q.neg_()
+                case.raw_indices.copy_(case.raw_indices.roll(-1, -1))
+                case.packed_indices.copy_(case.packed_indices.roll(-1, -1))
+                case.extra_length.sub_(17)
+                materialize_reconstructed_reference(case)
+            graph.replay()
+            params, data = make_remnant_reference_case(case)
+            expected, expected_lse = ref.ref_sparse_attn_decode(params, data)
+            torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(lse, expected_lse, rtol=2e-2, atol=2e-2)
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+def test_shared_cache_v41_post_rope_against_dense_reference():
+    torch.manual_seed(223)
+    device = torch.device("cuda")
+    keep, size = 192, 8
+    x = torch.randn((4, 512), device=device, dtype=torch.bfloat16)
+    phase = torch.linspace(-1, 2, 128, device=device).view(4, 32)
+    frequency = torch.stack((phase.cos(), phase.sin()), dim=-1)
+    loc = torch.arange(1, 5, dtype=torch.int32, device=device)
+    width = keep//2 + 96
+    page = torch.zeros((1, size*width), device=device, dtype=torch.uint8)
+    store_frequency = (torch.view_as_complex(frequency)
+                       if USE_SGL_KERNEL else frequency)
+    flash_mla.remnant_store_fp4(x, loc, page, size, keep, store_frequency)
+
+    # Independent E2M1 quantization: enumerate neighbors and choose even at exact
+    # midpoints. Rank retained coordinates using the reconstructed magnitudes.
+    dense = x.float()
+    re, im = dense[:, 448::2], dense[:, 449::2]
+    cos, sin = frequency.unbind(-1)
+    rotated = torch.stack((re*cos - im*sin, re*sin + im*cos), dim=-1)
+    dense[:,448:] = rotated.flatten(1).bfloat16().float()
+    scale = (dense.reshape(4,32,16).abs().amax(-1)*(1/6)).clamp(2**-9, 448)
+    scale = scale.to(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+    magnitudes = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6], device=device)
+    distances = ((dense/scale).abs()[:,:,None] - magnitudes).abs()
+    # Break exact ties in favor of the even code, independent of distance.
+    priority = torch.tensor([0,2,4,6,1,3,5,7], device=device)
+    neighbors = priority[distances.index_select(-1, priority).argmin(-1)]
+    values = (dense.sign() * magnitudes[neighbors] * scale).bfloat16().float()
+    chosen = values.abs().argsort(dim=-1, descending=True, stable=True)[:,:keep]
+    values = torch.zeros_like(values).scatter_(1, chosen, values.gather(1, chosen))
+    q = torch.randn((1,2,3,512), dtype=torch.bfloat16, device=device)
+    ids = torch.tensor([[[1,2,2,4], [3,4,-2,2]]], device=device, dtype=torch.int32)
+    lengths = torch.tensor([[4,3]], device=device, dtype=torch.int32)
+    swa = torch.zeros((1,size,1,584), dtype=torch.uint8, device=device)
+    swa_ids = torch.full((1,2,1), -1, dtype=torch.int32, device=device)
+    sink = torch.linspace(-1, 1, 3, device=device)
+    out, lse = flash_mla.remnant_attention(
+        q, swa, swa_ids, None, ids, lengths, page.view(1,size,1,width), None,
+        None, None, None, sink, 512**-.5, keep,
+    )
+    for i, valid in enumerate(([0,1,1,3], [2,3])):
+        keys = values[valid]
+        scores = (q[0,i].float() @ keys.T) * (512**-.5)
+        expected_lse = scores.logsumexp(-1)
+        prob = torch.softmax(torch.cat((scores, sink[:,None]), dim=1), dim=-1)[:,:-1]
+        torch.testing.assert_close(lse[0,:,i], expected_lse, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(out[0,i], (prob @ keys).bfloat16(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("first_bits", "expected_scale", "expected_pair"),
+    [(0x7F80, 0x7E, 0x27), (-128, 0x7E, 0x2F), (0x7FC0, 0x7F, 0), (-64, 0x7F, 0)],
+    ids=["positive-inf", "negative-inf", "positive-nan", "negative-nan"],
+)
+def test_shared_cache_fp4_nonfinite_group(first_bits, expected_scale, expected_pair):
+    # Coordinate 1 is 448. With a saturated scale it encodes as E2M1 1 (code 2).
+    keep, page_size = 64, 2
+    x = torch.zeros((1, 512), dtype=torch.bfloat16, device="cuda")
+    x.view(torch.int16)[0, 0] = first_bits
+    x[0, 1] = 448
+    loc = torch.ones(1, dtype=torch.int32, device="cuda")
+    data_bytes = keep // 2 + 64
+    page = torch.full((1, page_size * (data_bytes + 32)), 0xEE, dtype=torch.uint8, device="cuda")
+
+    flash_mla.remnant_store_fp4(x, loc, page, page_size, keep)
+    data = page[0, data_bytes : 2 * data_bytes]
+    scales = page[0, page_size * data_bytes + 32 :]
+    assert scales[0].item() == expected_scale
+    assert data[0].item() == expected_pair
+    assert data[1 : keep // 2].eq(0).all()
+    bitmap_bytes = data[keep // 2 :]
+    assert bitmap_bytes[:8].eq(255).all() and bitmap_bytes[8:].eq(0).all()
+
+
+@pytest.mark.parametrize(("decode", "locations"), [(True, 1), (True, 3), (False, 1)])
+def test_shared_cache_c4_rejects_wrong_location_count(decode, locations):
+    rows, keep = 2, 64
+    latent = torch.ones((rows, 512), device="cuda")
+    weight = torch.ones(512, device="cuda")
+    plan = torch.tensor([[4, 0, 0, 0], [8, 1, 0, 0]], device="cuda", dtype=torch.int32)
+    loc = torch.arange(locations, device="cuda", dtype=torch.int64)
+    values = torch.full((1, rows, keep), 13, dtype=torch.uint8, device="cuda")
+    bitmap = torch.full((1, rows, 8), 13, dtype=torch.uint64, device="cuda")
+    scales = torch.full((1, rows, 8), 13, dtype=torch.uint8, device="cuda")
+    planes = (values, bitmap, scales)
+    args = (latent, weight, 1e-6, plan, loc, decode)
+    with pytest.raises(RuntimeError, match="location"):
+        if USE_SGL_KERNEL:
+            flash_mla.remnant_store_c4(*args, planes)
+        else:
+            flash_mla.remnant_store_c4(*args, *planes)
+    assert all(plane.eq(13).all() for plane in planes)

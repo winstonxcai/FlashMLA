@@ -1,9 +1,12 @@
 // Author: Winston Cai. Packed dispatch on the v0.5.22 V4 API.
+#include <limits>
+
 #include "common.h"
 
 #include "kernels/params.h"
 
 #include "kernels/sm90/decode/sparse/splitkv_mla.h"
+#include "kernels/sm90/decode/sparse/fixed_width/splitkv_mla.h"
 #ifdef FLASHMLA_ENABLE_SM100
 #include "kernels/sm100/decode/sparse/head64/kernel.h"
 #include "kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/phase1.h"
@@ -108,7 +111,7 @@ protected:
   void run_(const SparseAttnDecodeParams &params,
             const std::vector<FeatureT> &) override {
     DISPATCH_NUM_HEADS(params.h_q, NUM_HEADS, [&]() {
-      sm90::decode::sparse::run_flash_splitkv_mla_fp8_sparse_kernel<
+      sm90::decode::sparse::fixed_width::run_flash_splitkv_mla_fp8_sparse_kernel<
           ModelType::V4, NUM_HEADS, false, FP4_MODE>(params);
     });
   }
@@ -138,7 +141,7 @@ public:
 protected:
     void run_(const SparseAttnDecodeParams &params, const std::vector<FeatureT> &required_features) override {
         DISPATCH_NUM_HEADS(params.h_q, NUM_HEADS, [&]() {
-            sm90::decode::sparse::run_flash_splitkv_mla_fp8_sparse_kernel<
+            sm90::decode::sparse::fixed_width::run_flash_splitkv_mla_fp8_sparse_kernel<
                 ModelType::V4, NUM_HEADS, true>(params);
         });
     }
@@ -335,7 +338,6 @@ sparse_attn_decode_interface_impl(
     bool have_attn_sink = attn_sink.has_value();
 
     int extra_num_blocks = 0, extra_page_block_size = 0, extra_topk = 0;
-    int remnant_num_pages = 0, remnant_page_size = 0;
     if constexpr (REMNANT) {
         TORCH_CHECK(d_qk == 512, "Remnant C4 decode requires MODEL1 head_size_k == 512");
         TORCH_CHECK(!have_extra_kcache, "Remnant C4 decode does not accept a dense extra_kv tensor");
@@ -360,8 +362,10 @@ sparse_attn_decode_interface_impl(
         KU_CHECK_NDIM(remnant_scales, 3);
         KU_CHECK_NDIM(remnant_raw_indices, 3);
         KU_CHECK_NDIM(remnant_freqs, 3);
-        remnant_num_pages = remnant_values->size(0);
-        remnant_page_size = remnant_values->size(1);
+        const int64_t remnant_num_pages = remnant_values->size(0);
+        const int64_t remnant_page_size = remnant_values->size(1);
+        TORCH_CHECK(remnant_page_size > 0 && remnant_page_size <= std::numeric_limits<int>::max(),
+                    "Remnant page size must be a positive int32");
         TORCH_CHECK(remnant_values->size(2) == 256, "Remnant values must have 256 codes per row");
         TORCH_CHECK(remnant_bitmaps->size(0) == remnant_num_pages && remnant_bitmaps->size(1) == remnant_page_size && remnant_bitmaps->size(2) == 8, "Remnant bitmap shape must be [pages, page_size, 8]");
         TORCH_CHECK(remnant_scales->size(0) == remnant_num_pages && remnant_scales->size(1) == remnant_page_size && remnant_scales->size(2) == 8, "Remnant scale shape must be [pages, page_size, 8]");
@@ -547,11 +551,11 @@ sparse_attn_decode_interface_impl(
 
     DecodeImplBase* impl;
     if constexpr (FP4_MODE != FP4DecodeMode::Stock) {
-      TORCH_CHECK(arch.is_sm90a(), "V4.1 FP4 Direct requires SM90a");
+      TORCH_CHECK(arch.is_sm90a(), "V4.1 FP4 decode requires SM90a");
       TORCH_CHECK(model_type == ModelType::V4 && have_extra_kcache,
-                  "FP4 Direct requires V4 SWA and a global FP4 cache");
+                  "FP4 decode requires V4 SWA and a global FP4 cache");
       TORCH_CHECK(topk % 64 == 0 && extra_topk % 64 == 0,
-                  "FP4 Direct index widths must be padded to 64");
+                  "FP4 decode index widths must be padded to 64");
       TORCH_CHECK(extra_page_block_size > 0 && extra_page_block_size % 64 == 0,
                   "FP4 page size must be a positive multiple of 64");
       TORCH_CHECK(
@@ -567,12 +571,12 @@ sparse_attn_decode_interface_impl(
       TORCH_CHECK(reinterpret_cast<uintptr_t>(extra_kv->data_ptr()) %
                           PackedFP4CacheFormat::ALIGNMENT ==
                       0,
-                  "FP4 Direct cache base must be 16-byte aligned; copy "
+                  "FP4 decode cache base must be 16-byte aligned; copy "
                   "storage-offset views into aligned storage");
       impl = new Decode_Sm90_FP4_Impl<FP4_MODE>();
     } else if constexpr (REMNANT) {
       TORCH_CHECK(arch.is_sm90a(),
-                  "Remnant direct decode currently requires SM90a");
+                  "Remnant decode currently requires SM90a");
       impl = new Decode_Sm90_Remnant_Impl();
     }
 #ifdef FLASHMLA_ENABLE_SM100
@@ -602,9 +606,9 @@ sparse_attn_decode_interface_impl(
 
 #ifdef FLASHMLA_ENABLE_READY_WAIT_CYCLES
     if (ready_wait_cycles_out != nullptr) {
-        TORCH_CHECK(!REMNANT, "ready-wait cycle capture is native-only");
+        TORCH_CHECK(!REMNANT, "ready-wait cycle capture is stock-only");
         TORCH_CHECK(arch.is_sm90a() && d_qk == 512 && d_v == 512 && h_q == 128,
-                    "ready-wait cycle capture requires native SM90 H128 D512");
+                    "ready-wait cycle capture requires stock SM90 H128 D512");
         const int ready_wait_blocks = (topk + 63) / 64 + (extra_topk + 63) / 64;
         *ready_wait_cycles_out = torch::full(
             {impl_meta.num_sm_parts, s_q, h_q / 64, ready_wait_blocks, 3},
@@ -647,22 +651,24 @@ sparse_attn_decode_interface_impl(
     };
 
     if constexpr (REMNANT) {
-        TORCH_CHECK(model_type == ModelType::V4, "Packed Direct requires V4 Native SWA bytes");
+        TORCH_CHECK(model_type == ModelType::V4, "Remnant requires stock V4 SWA bytes");
         params.remnant_values = remnant_values->data_ptr<uint8_t>();
-        params.remnant_bitmaps = remnant_bitmaps->data_ptr<uint64_t>();
+        params.remnant_bitmaps = static_cast<const uint8_t *>(remnant_bitmaps->data_ptr());
         params.remnant_scales = remnant_scales->data_ptr<uint8_t>();
         params.remnant_raw_indices = remnant_raw_indices->data_ptr<int>();
         params.remnant_freqs = remnant_freqs->data_ptr<float>();
-        params.remnant_num_pages = remnant_num_pages;
-        params.remnant_page_size = remnant_page_size;
-        params.stride_remnant_values_page = int64_stride_to_int(remnant_values->stride(0));
-        params.stride_remnant_values_row = int64_stride_to_int(remnant_values->stride(1));
-        params.stride_remnant_bitmaps_page = int64_stride_to_int(remnant_bitmaps->stride(0));
-        params.stride_remnant_bitmaps_row = int64_stride_to_int(remnant_bitmaps->stride(1));
-        params.stride_remnant_scales_page = int64_stride_to_int(remnant_scales->stride(0));
-        params.stride_remnant_scales_row = int64_stride_to_int(remnant_scales->stride(1));
-        params.stride_remnant_raw_indices_b = int64_stride_to_int(remnant_raw_indices->stride(0));
-        params.stride_remnant_raw_indices_s_q = int64_stride_to_int(remnant_raw_indices->stride(1));
+        params.remnant_num_slots = remnant_values->numel() / 256;
+        params.remnant_page_size = static_cast<int>(remnant_values->size(1));
+        // Each complete RoPE position occupies 32 contiguous float pairs.
+        params.remnant_frequency_rows = remnant_freqs->numel() / 64;
+        params.stride_remnant_values_page = remnant_values->stride(0);
+        params.stride_remnant_values_row = remnant_values->stride(1);
+        params.stride_remnant_bitmaps_page_bytes = remnant_bitmaps->stride(0) * int64_t(sizeof(uint64_t));
+        params.stride_remnant_bitmaps_row_bytes = remnant_bitmaps->stride(1) * int64_t(sizeof(uint64_t));
+        params.stride_remnant_scales_page = remnant_scales->stride(0);
+        params.stride_remnant_scales_row = remnant_scales->stride(1);
+        params.stride_remnant_raw_indices_b = remnant_raw_indices->stride(0);
+        params.stride_remnant_raw_indices_s_q = remnant_raw_indices->stride(1);
     }
 
     at::Tensor o_accum, lse_accum;
@@ -807,7 +813,7 @@ sparse_attn_decode_fp4_interface(
         q, kv, indices, topk_length, attn_sink, metadata, splits, extra_kv,
         extra_indices, extra_topk_length, 512, sm_scale, std::string("V4"),
         std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
-  return sparse_attn_decode_interface_impl<false, FP4DecodeMode::Native>(
+  return sparse_attn_decode_interface_impl<false, FP4DecodeMode::Unpruned>(
       q, kv, indices, topk_length, attn_sink, metadata, splits, extra_kv,
       extra_indices, extra_topk_length, 512, sm_scale, std::string("V4"),
       std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt);

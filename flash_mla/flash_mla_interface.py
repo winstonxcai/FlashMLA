@@ -493,7 +493,7 @@ def flash_mla_with_remnant_kvcache(
     ``k_cache`` and ``indices`` carry the ordinary sparse region. The C4
     region is described by physical ``extra_indices_in_kvcache`` and the
     matching raw token positions. This wrapper intentionally stays separate
-    from ``flash_mla_with_kvcache`` so the stock API and Native path remain
+    from ``flash_mla_with_kvcache`` so the stock API and baseline path remain
     unchanged.
     """
     if sm_scale is None:
@@ -537,11 +537,11 @@ def flash_mla_with_fp4_kvcache(
     attn_sink: Optional[torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """SM90 Direct over V4 SWA and post-RoPE V4.1 FP4 global pages.
+    """SM90 decode over V4 SWA and post-RoPE V4.1 FP4 global pages.
 
     Author: Winston Cai.
     Pages are uint8 [pages,P,1,288 or 224] views over SoA bytes: P data
-    rows (256 Native; 128 codes + 64 bitmap Packed), then P 32-byte E4M3
+    rows (256 unpruned FP4 codes or 128 codes + 64 bitmap bytes), then P 32-byte E4M3
     scale rows. Eight bitmap words are MSB-first. Indices are physical int32
     [B,S,K] padded to 64; lengths [B] mask poison outside valid selections.
     Scheduling is regenerated on the current stream on every invocation,
@@ -561,3 +561,67 @@ def flash_mla_with_fp4_kvcache(
         scale,
     )
     return out, lse
+
+def remnant_store_c4(
+    latent: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    plan: torch.Tensor,
+    locations: torch.Tensor,
+    decode: bool,
+    values: torch.Tensor,
+    bitmap: torch.Tensor,
+    scales: torch.Tensor,
+) -> None:
+    """Select and normalize FP32 compressor rows into caller-owned C4 planes.
+
+    Values [pages,P,N], MSB-first bitmaps and UE8M0 scales [pages,P,8] use
+    ascending coordinates. Valid compressor rows must have unique destinations.
+    """
+    torch.ops.flash_mla.remnant_store_c4(
+        latent, norm_weight, norm_eps, plan, locations, decode, values, bitmap, scales
+    )
+
+
+def remnant_store_fp4(
+    x: torch.Tensor,
+    locations: torch.Tensor,
+    cache: torch.Tensor,
+    page_size: int,
+    keep_count: int,
+    freqs: Optional[torch.Tensor] = None,
+) -> None:
+    """Write BF16 V4.1 global cache rows into padded byte pages on the current stream.
+
+    Optional RoPE frequencies contain 32 contiguous float32 pairs per input row.
+    Live positive locations must be unique within this launch.
+    """
+    torch.ops.flash_mla.remnant_store_fp4(x, locations, cache, page_size, keep_count, freqs)
+
+
+def remnant_attention(
+    q: torch.Tensor,
+    swa: torch.Tensor,
+    swa_ids: torch.Tensor,
+    swa_lengths: Optional[torch.Tensor],
+    extra_ids: torch.Tensor,
+    extra_lengths: Optional[torch.Tensor],
+    extra: torch.Tensor,
+    bitmap: Optional[torch.Tensor],
+    scales: Optional[torch.Tensor],
+    raw_ids: Optional[torch.Tensor],
+    freqs: Optional[torch.Tensor],
+    sink: Optional[torch.Tensor],
+    scale: float,
+    keep_count: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Read paged SWA and packed history directly for prefill or decode.
+
+    Queries are BF16 [B,S,H,512]. Each int32 index row [B,S,K] lists physical
+    cache slots, with optional [B] or [B,S] lengths. C4 also receives logical
+    IDs and all RoPE frequencies. Returns BF16 output and sink-free FP32 LSE.
+    """
+    return torch.ops.flash_mla.remnant_attention(
+        q, swa, swa_ids, swa_lengths, extra_ids, extra_lengths, extra, bitmap, scales,
+        raw_ids, freqs, sink, scale, keep_count,
+    )

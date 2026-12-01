@@ -4,9 +4,9 @@
 #define E009_H64_BRANCHLESS_WINDOW 1
 // Authored by Winston Cai.
 
-#include "../splitkv_mla.cuh"
+#include "../fixed_width/splitkv_mla.cuh"
 
-namespace sm90::decode::sparse {
+namespace sm90::decode::sparse::fixed_width {
 
 template void run_flash_splitkv_mla_fp8_sparse_kernel<ModelType::V4, 64, true>(const SparseAttnDecodeParams &params);
 
