@@ -5,6 +5,7 @@ Author: Winston Cai.
 
 import dataclasses
 import json
+import os
 
 import pytest
 import torch
@@ -14,7 +15,10 @@ import torch
 on_sm90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
 pytestmark = pytest.mark.skipif(not on_sm90, reason="An SM90 GPU is required")
 if on_sm90:
-    import flash_mla
+    if os.environ.get("REMNANT_TEST_SGL_KERNEL") == "1":
+        from sgl_kernel import flash_mla
+    else:
+        import flash_mla
     from lib import make_remnant_case, make_remnant_reference_case, materialize_remnant_native
     import ref
 
@@ -404,10 +408,12 @@ def test_shared_cache_packed_store_and_attention(keep: int, fp4: bool):
         scales = torch.zeros_like(bitmap, dtype=torch.uint8)
         # Cover padded prefill plans as well as 64-bit physical location bounds.
         plan = torch.tensor([[4,0,0,0], [8,1,0,0], [-1,2,0,0]], **integer)
-        flash_mla.remnant_store_c4(
-            source, torch.ones(512, **device_kwargs), 1e-6, plan, slots,
-            False, extra, bitmap, scales,
-        )
+        args = (source, torch.ones(512, **device_kwargs), 1e-6, plan, slots, False)
+        planes = (extra, bitmap, scales)
+        if os.environ.get("REMNANT_TEST_SGL_KERNEL") == "1":
+            flash_mla.remnant_store_c4(*args, planes)
+        else:
+            flash_mla.remnant_store_c4(*args, *planes)
         mask = bitmap[0,1].view(torch.uint8).reshape(8, 8)
         assert mask[:8-keep//64].eq(0).all() and mask[8-keep//64:].eq(255).all()
         assert extra[0,0].eq(0xee).all() and extra[0,2:].eq(0xee).all()
@@ -490,7 +496,9 @@ def test_shared_cache_v41_post_rope_against_dense_reference():
     loc = torch.arange(1, 5, dtype=torch.int32, device=device)
     width = keep//2 + 96
     page = torch.zeros((1, size*width), device=device, dtype=torch.uint8)
-    flash_mla.remnant_store_fp4(x, loc, page, size, keep, frequency)
+    store_frequency = (torch.view_as_complex(frequency)
+                       if os.environ.get("REMNANT_TEST_SGL_KERNEL") == "1" else frequency)
+    flash_mla.remnant_store_fp4(x, loc, page, size, keep, store_frequency)
 
     # Independent E2M1 quantization: enumerate neighbors and choose even at exact
     # midpoints. Rank retained coordinates using the reconstructed magnitudes.
