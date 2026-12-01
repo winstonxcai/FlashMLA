@@ -1,4 +1,4 @@
-"""Direct Remnant decode parity and CUDA graph coverage.
+"""Remnant decode parity and CUDA graph coverage.
 
 Author: Winston Cai.
 """
@@ -19,7 +19,11 @@ if on_sm90:
         from sgl_kernel import flash_mla
     else:
         import flash_mla
-    from lib import make_remnant_case, make_remnant_reference_case, materialize_remnant_native
+    from lib import (
+        make_remnant_case,
+        make_remnant_reference_case,
+        materialize_reconstructed_reference,
+    )
     import ref
 
 
@@ -40,7 +44,7 @@ def gen_testcase() -> list[RemnantTestParam]:
     ]
 
 
-def _run_native(case, *, metadata=None):
+def _run_reconstructed_reference(case, *, metadata=None):
     meta = metadata if metadata is not None else flash_mla.get_mla_metadata()[0]
     return flash_mla.flash_mla_with_kvcache(
         case.q,
@@ -55,8 +59,8 @@ def _run_native(case, *, metadata=None):
         True,
         case.swa_indices,
         case.sink,
-        case.native_cache,
-        case.native_indices,
+        case.reference_cache,
+        case.reference_indices,
         case.swa_length,
         case.extra_length,
     )
@@ -113,7 +117,7 @@ def _install_bitmap_edge_patterns(case):
     packed_bitmap = (packed_bits * shifts.view(1, 1, 64)).sum(-1).view(torch.uint64)
     bitmaps.copy_(packed_bitmap.reshape_as(bitmaps))
     scales.fill_(127)
-    materialize_remnant_native(case)
+    materialize_reconstructed_reference(case)
 
 
 @pytest.mark.parametrize(
@@ -121,54 +125,54 @@ def _install_bitmap_edge_patterns(case):
     gen_testcase(),
     ids=lambda params: f"H{params.num_heads}-B{params.batch}-K{params.topk_length}",
 )
-def test_direct_decode_matches_native(params: RemnantTestParam):
+def test_remnant_decode_matches_reconstructed_reference(params: RemnantTestParam):
     case = make_remnant_case(params.num_heads, params.topk_length, batch=params.batch)
     # The public [page, token, 1, 584] view has a synthetic row width; the
     # decoder addresses the physical 576-byte data rows plus the page scale
-    # tail. Inspect the backing page bytes for the native-code check.
-    native_code_bytes = case.native_storage[:, : 64 * 576].view(-1, 64, 576)[..., :448]
+    # tail. Inspect the backing page bytes for the reconstructed FP8 code check.
+    reference_code_bytes = case.reference_storage[:, : 64 * 576].view(-1, 64, 576)[..., :448]
     packed_code_bytes = case.packed_buffers[0]
     # E4M3FN reserves both sign variants of exponent=15, mantissa=7 for NaN.
-    native_nan_codes = ((native_code_bytes & 0x7F) == 0x7F).sum().item()
+    reference_nan_codes = ((reference_code_bytes & 0x7F) == 0x7F).sum().item()
     packed_nan_codes = ((packed_code_bytes & 0x7F) == 0x7F).sum().item()
     assert (
-        native_nan_codes == 0
-    ), f"Native cache contains {native_nan_codes} NaN FP8 codes"
+        reference_nan_codes == 0
+    ), f"Reconstructed reference contains {reference_nan_codes} NaN FP8 codes"
     assert (
         packed_nan_codes == 0
     ), f"Packed cache contains {packed_nan_codes} NaN FP8 codes"
-    native_out, native_lse = _run_native(case)
-    direct_out, direct_lse = _run_remnant(case)
-    assert torch.isfinite(native_out).all(), "Native reference output is non-finite"
-    assert torch.isfinite(native_lse).all(), "Native reference LSE is non-finite"
-    assert torch.isfinite(direct_out).all(), "Direct Remnant output is non-finite"
-    assert torch.isfinite(direct_lse).all(), "Direct Remnant LSE is non-finite"
-    torch.testing.assert_close(direct_out, native_out, atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(direct_lse, native_lse, atol=2.0e-2, rtol=2.0e-2)
+    reference_out, reference_lse = _run_reconstructed_reference(case)
+    remnant_out, remnant_lse = _run_remnant(case)
+    assert torch.isfinite(reference_out).all(), "Reconstructed reference output is non-finite"
+    assert torch.isfinite(reference_lse).all(), "Reconstructed reference LSE is non-finite"
+    assert torch.isfinite(remnant_out).all(), "Remnant output is non-finite"
+    assert torch.isfinite(remnant_lse).all(), "Remnant LSE is non-finite"
+    torch.testing.assert_close(remnant_out, reference_out, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(remnant_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
     reference_params, reference_case = make_remnant_reference_case(case)
-    reference_out, reference_lse = ref.ref_sparse_attn_decode(
+    torch_out, torch_lse = ref.ref_sparse_attn_decode(
         reference_params, reference_case
     )
-    torch.testing.assert_close(native_out, reference_out, atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(native_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(reference_out, torch_out, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(reference_lse, torch_lse, atol=2.0e-2, rtol=2.0e-2)
 
 
 @pytest.mark.parametrize("num_heads", [64, 128], ids=lambda heads: f"H{heads}")
-def test_direct_decode_mixed_lengths_and_poisoned_padding(num_heads: int):
+def test_remnant_decode_mixed_lengths_and_poisoned_padding(num_heads: int):
     case = make_remnant_case(num_heads, 512, batch=8)
     lengths = torch.tensor(
         [0, 1, 63, 64, 65, 317, 511, 512], device="cuda", dtype=torch.int32
     )
     case.extra_length.copy_(lengths)
-    # Native was materialized before poisoning. Both paths must ignore every
+    # The reference was reconstructed before poisoning. Both paths must ignore every
     # selection at or beyond the per-request length.
     for request, length in enumerate(lengths.tolist()):
         case.packed_indices[request, :, length:] = torch.iinfo(torch.int32).max
         case.raw_indices[request, :, length:] = -1
-    native_out, native_lse = _run_native(case)
-    direct_out, direct_lse = _run_remnant(case)
-    torch.testing.assert_close(direct_out, native_out, atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(direct_lse, native_lse, atol=2.0e-2, rtol=2.0e-2)
+    reference_out, reference_lse = _run_reconstructed_reference(case)
+    remnant_out, remnant_lse = _run_remnant(case)
+    torch.testing.assert_close(remnant_out, reference_out, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(remnant_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
 
 
 def _bitmap_attention_references(q, kv, invalid, sink, sm_scale, metadata, tile):
@@ -239,25 +243,23 @@ def _bitmap_attention_references(q, kv, invalid, sink, sm_scale, metadata, tile)
 
 
 @pytest.mark.parametrize("num_heads", [64, 128], ids=lambda heads: f"H{heads}")
-def test_direct_decode_bitmap_expansion_edge_patterns(num_heads: int, record_property):
+def test_remnant_decode_bitmap_expansion_edge_patterns(num_heads: int, record_property):
     case = make_remnant_case(num_heads, 512, batch=8)
     _install_bitmap_edge_patterns(case)
-    native_metadata = flash_mla.get_mla_metadata()[0]
-    direct_metadata = flash_mla.get_mla_metadata()[0]
-    native_out, native_lse = _run_native(case, metadata=native_metadata)
-    direct_out, direct_lse = _run_remnant(case, metadata=direct_metadata)
-    for value in (native_out, native_lse, direct_out, direct_lse):
+    reference_metadata = flash_mla.get_mla_metadata()[0]
+    remnant_metadata = flash_mla.get_mla_metadata()[0]
+    reference_out, reference_lse = _run_reconstructed_reference(case, metadata=reference_metadata)
+    remnant_out, remnant_lse = _run_remnant(case, metadata=remnant_metadata)
+    for value in (reference_out, reference_lse, remnant_out, remnant_lse):
         assert torch.isfinite(value).all()
-    torch.testing.assert_close(direct_out, native_out, atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(direct_lse, native_lse, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(remnant_out, reference_out, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(remnant_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
 
     reference_params, reference_case = make_remnant_reference_case(case)
-    reference_out, reference_lse = ref.ref_sparse_attn_decode(
-        reference_params, reference_case
-    )
+    _, torch_lse = ref.ref_sparse_attn_decode(reference_params, reference_case)
     # The LSE contract and ordinary FP32-reference checks remain unchanged.
-    torch.testing.assert_close(native_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(direct_lse, reference_lse, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(reference_lse, torch_lse, atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(remnant_lse, torch_lse, atol=2.0e-2, rtol=2.0e-2)
     kvs, masks = [], []
     for scope in (reference_case.kv_scope, reference_case.extra_kv_scope):
         indices = scope.indices_in_kvcache
@@ -282,8 +284,8 @@ def test_direct_decode_bitmap_expansion_edge_patterns(num_heads: int, record_pro
     inherited_location = (2, 63, 497) if num_heads == 64 else (3, 46, 464)
     diagnostics = {"heads": num_heads, "modes": {}}
     for mode, actual, metadata, tile in (
-        ("native", native_out, native_metadata, 64),
-        ("direct", direct_out, direct_metadata, 32 if num_heads == 64 else 64),
+        ("reconstructed_reference", reference_out, reference_metadata, 64),
+        ("remnant", remnant_out, remnant_metadata, 32 if num_heads == 64 else 64),
     ):
         references = _bitmap_attention_references(
             case.q.cpu().squeeze(1),
@@ -327,7 +329,7 @@ def test_direct_decode_bitmap_expansion_edge_patterns(num_heads: int, record_pro
 
 @pytest.mark.parametrize("num_heads", [64, 128], ids=lambda heads: f"H{heads}")
 @pytest.mark.parametrize("batch", [8, 16, 32], ids=lambda batch: f"B{batch}")
-def test_direct_decode_cuda_graph_replay(num_heads: int, batch: int):
+def test_remnant_decode_cuda_graph_replay(num_heads: int, batch: int):
     case = make_remnant_case(num_heads, 512, batch=batch)
     meta = flash_mla.get_mla_metadata()[0]
     for _ in range(3):
@@ -352,9 +354,9 @@ def test_direct_decode_cuda_graph_replay(num_heads: int, batch: int):
     graph.replay()
     torch.cuda.synchronize()
     first = tuple(value.clone() for value in captured)
-    native_first = _run_native(case)
-    torch.testing.assert_close(first[0], native_first[0], atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(first[1], native_first[1], atol=2.0e-2, rtol=2.0e-2)
+    reference_first = _run_reconstructed_reference(case)
+    torch.testing.assert_close(first[0], reference_first[0], atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(first[1], reference_first[1], atol=2.0e-2, rtol=2.0e-2)
 
     # Inputs must remain live after capture.  This catches a graph that only
     # proves replay of an unchanged buffer rather than replay correctness.
@@ -363,13 +365,13 @@ def test_direct_decode_cuda_graph_replay(num_heads: int, batch: int):
     case.packed_indices.copy_(case.packed_indices.roll(1, dims=-1))
     case.raw_indices.copy_(case.raw_indices.roll(1, dims=-1))
     case.extra_length.sub_(13)
-    materialize_remnant_native(case)
+    materialize_reconstructed_reference(case)
     graph.replay()
     torch.cuda.synchronize()
     second = tuple(value.clone() for value in captured)
-    native_second = _run_native(case)
-    torch.testing.assert_close(second[0], native_second[0], atol=2.0e-2, rtol=2.0e-2)
-    torch.testing.assert_close(second[1], native_second[1], atol=2.0e-2, rtol=2.0e-2)
+    reference_second = _run_reconstructed_reference(case)
+    torch.testing.assert_close(second[0], reference_second[0], atol=2.0e-2, rtol=2.0e-2)
+    torch.testing.assert_close(second[1], reference_second[1], atol=2.0e-2, rtol=2.0e-2)
     assert not torch.equal(first[0], second[0])
 
 
@@ -477,7 +479,7 @@ def test_shared_cache_changing_input_replay_on_stream():
                 case.raw_indices.copy_(case.raw_indices.roll(-1, -1))
                 case.packed_indices.copy_(case.packed_indices.roll(-1, -1))
                 case.extra_length.sub_(17)
-                materialize_remnant_native(case)
+                materialize_reconstructed_reference(case)
             graph.replay()
             params, data = make_remnant_reference_case(case)
             expected, expected_lse = ref.ref_sparse_attn_decode(params, data)

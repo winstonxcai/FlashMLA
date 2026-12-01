@@ -49,7 +49,7 @@ public:
 
 static_assert(NUM_HEADS == 64 || NUM_HEADS == 128);
 static_assert(FP4_MODE == FP4DecodeMode::Stock ||
-              FP4_MODE == FP4DecodeMode::Native ||
+              FP4_MODE == FP4DecodeMode::Unpruned ||
               FP4_MODE == FP4DecodeMode::Packed);
 static_assert(FP4_MODE == FP4DecodeMode::Stock ||
               (MODEL_TYPE == ModelType::V4 && !REMNANT));
@@ -144,7 +144,7 @@ struct SharedMemoryPlan {
     bool is_kv_valid[NUM_K_BUFS][TOPK_BLOCK_SIZE];
 
     float sM[BLOCK_M], sL[BLOCK_M], sScale[BLOCK_M], sOScale[BLOCK_M];
-    // This storage is present only in Remnant instantiations. Native keeps
+    // This storage is present only in Remnant instantiations. Stock decode keeps
     // the stock shared-memory footprint and occupancy constraints.
     RemnantScratchStorage<REMNANT, NUM_K_BUFS, REMNANT_ROWS, REMNANT_PREFIX_STRIDE> remnant;
     FP4ScratchStorage<FP4_MODE == FP4DecodeMode::Packed, NUM_K_BUFS,

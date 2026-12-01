@@ -2,9 +2,9 @@
 
 #include "params.h"
 
-// Author: Winston Cai. Native/Packed opt into SM90 FP4; Stock keeps existing
+// Author: Winston Cai. Unpruned/Packed opt into SM90 FP4; Stock keeps existing
 // dispatch, including the upstream SM100 formats.
-enum class FP4DecodeMode { Stock, Native, Packed };
+enum class FP4DecodeMode { Stock, Unpruned, Packed };
 
 // Layout of paged quantized KV cache. A page block holds page_block_size tokens as two byte arrays, one row per token:
 //   [page_block_size, TMA_K_STRIDE]                        token data: D_FP4 / 2 + D_FP8 bytes of quantized values,
@@ -37,17 +37,17 @@ struct KVCacheFormat {
     static constexpr int BYTES_PER_TOKEN = TMA_K_STRIDE + (IS_V32 ? 0 : NUM_SCALES_EACH_TOKEN * SCALE_BYTES);
 };
 
-// Author: Winston Cai. Persistent Packed FP4 shares Native's quantization;
+// Author: Winston Cai. Persistent Packed FP4 shares unpruned FP4 quantization;
 // only coordinate storage differs. The SoA scale plane follows all data rows.
 struct PackedFP4CacheFormat {
-  using Native = KVCacheFormat<ModelType::V41_FP4>;
-  static constexpr int HEAD_DIM = Native::D_QK;
+  using UnprunedFP4 = KVCacheFormat<ModelType::V41_FP4>;
+  static constexpr int HEAD_DIM = UnprunedFP4::D_QK;
   static constexpr int SURVIVORS = HEAD_DIM / 2;
   static constexpr int VALUE_BYTES = SURVIVORS / 2;
   static constexpr int BITMAP_WORDS = HEAD_DIM / 64;
   static constexpr int BITMAP_BYTES = BITMAP_WORDS * sizeof(uint64_t);
   static constexpr int DATA_BYTES = VALUE_BYTES + BITMAP_BYTES;
-  static constexpr int SCALE_BYTES = Native::NUM_SCALES_EACH_TOKEN;
+  static constexpr int SCALE_BYTES = UnprunedFP4::NUM_SCALES_EACH_TOKEN;
   static constexpr int BYTES_PER_TOKEN = DATA_BYTES + SCALE_BYTES;
   static constexpr int ALIGNMENT = 16;
   static constexpr int GUARDED_VALUE_BYTES = VALUE_BYTES + ALIGNMENT;

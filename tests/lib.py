@@ -34,9 +34,9 @@ class RemnantCase:
     raw_indices: torch.Tensor
     extra_length: torch.Tensor
     freqs: torch.Tensor
-    native_cache: torch.Tensor
-    native_indices: torch.Tensor
-    native_storage: torch.Tensor
+    reference_cache: torch.Tensor
+    reference_indices: torch.Tensor
+    reference_storage: torch.Tensor
     mask: torch.Tensor
     sink: torch.Tensor
     sm_scale: float
@@ -107,7 +107,7 @@ def _remnant_make_freqs(max_position: int, device: torch.device) -> torch.Tensor
     return table.contiguous()
 
 
-def _remnant_native_from_packed(
+def _reconstruct_remnant_reference(
     buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     mask: torch.Tensor,
     physical: torch.Tensor,
@@ -165,18 +165,18 @@ def _remnant_native_from_packed(
         storage[page, data_base + REMNANT_NOPE_DIM : data_base + 576] = (
             rotated_tail.view(torch.uint8)
         )
-    native_cache = storage.as_strided(
+    reference_cache = storage.as_strided(
         (pages, REMNANT_PAGE_SIZE, 1, 584),
         (bytes_per_page, 584, 584, 1),
     )
-    native_indices = torch.arange(rows, dtype=torch.int32, device=raw.device).view(
+    reference_indices = torch.arange(rows, dtype=torch.int32, device=raw.device).view(
         batch, 1, selected_k
     )
-    return native_cache, native_indices, storage
+    return reference_cache, reference_indices, storage
 
 
-def materialize_remnant_native(case: RemnantCase) -> None:
-    """Reconstruct selected Packed rows into the reusable Native workspace."""
+def materialize_reconstructed_reference(case: RemnantCase) -> None:
+    """Reconstruct selected Packed rows into the reusable reference workspace."""
     values, _, scales = case.packed_buffers
     source = case.packed_indices.reshape(-1)
     raw = case.raw_indices.reshape(-1)
@@ -230,14 +230,14 @@ def materialize_remnant_native(case: RemnantCase) -> None:
         valid[:, None], selected_scales, torch.zeros_like(selected_scales)
     )
 
-    case.native_storage.zero_()
-    for page in range(case.native_storage.shape[0]):
+    case.reference_storage.zero_()
+    for page in range(case.reference_storage.shape[0]):
         begin = page * REMNANT_PAGE_SIZE
         end = begin + REMNANT_PAGE_SIZE
-        case.native_storage[page, : REMNANT_PAGE_SIZE * 576].view(
+        case.reference_storage[page, : REMNANT_PAGE_SIZE * 576].view(
             REMNANT_PAGE_SIZE, 576
         ).copy_(codes[begin:end])
-        case.native_storage[
+        case.reference_storage[
             page, REMNANT_PAGE_SIZE * 576 : REMNANT_PAGE_SIZE * 584
         ].copy_(selected_scales[begin:end].reshape(-1))
 
@@ -303,7 +303,7 @@ def make_remnant_case(
         raw_indices[:, :, topk_length:] = -1
     extra_length = torch.full((batch,), topk_length, dtype=torch.int32, device=device)
     freqs = _remnant_make_freqs(max(128, int(raw_indices.max().item()) + 2), device)
-    native_cache, native_indices, native_storage = _remnant_native_from_packed(
+    reference_cache, reference_indices, reference_storage = _reconstruct_remnant_reference(
         packed, mask, packed_indices, raw_indices, freqs
     )
     q = base_case.q.to(device=device, dtype=torch.bfloat16).contiguous()
@@ -323,9 +323,9 @@ def make_remnant_case(
         raw_indices=raw_indices.contiguous(),
         extra_length=extra_length,
         freqs=freqs,
-        native_cache=native_cache,
-        native_indices=native_indices.contiguous(),
-        native_storage=native_storage,
+        reference_cache=reference_cache,
+        reference_indices=reference_indices.contiguous(),
+        reference_storage=reference_storage,
         mask=mask,
         sink=sink,
         sm_scale=base_case.sm_scale,
@@ -335,7 +335,7 @@ def make_remnant_case(
 def make_remnant_reference_case(
     case: RemnantCase,
 ) -> tuple["TestParam", "TestcaseForDecode"]:
-    """Expose the same Native tensors through the upstream Torch reference."""
+    """Expose the same reconstructed reference tensors through the upstream Torch reference."""
     batch = case.q.shape[0]
     num_heads = case.q.shape[2]
     params = TestParam(
@@ -351,7 +351,7 @@ def make_remnant_reference_case(
             b=batch,
             is_varlen=False,
             have_zero_seqlen_k=False,
-            extra_s_k=case.native_cache.shape[0] * REMNANT_PAGE_SIZE,
+            extra_s_k=case.reference_cache.shape[0] * REMNANT_PAGE_SIZE,
             extra_topk=case.packed_indices.shape[-1],
             block_size=REMNANT_PAGE_SIZE,
             extra_block_size=REMNANT_PAGE_SIZE,
@@ -360,19 +360,19 @@ def make_remnant_reference_case(
     )
 
     swa_quantized = case.swa_cache.view(torch.float8_e4m3fn)
-    native_quantized = case.native_cache.view(torch.float8_e4m3fn)
+    reference_quantized = case.reference_cache.view(torch.float8_e4m3fn)
     swa_blocked = quant.dequantize_k_cache(
         swa_quantized, quant.KVCacheLayout.V4_FP8Sparse
     )
-    native_blocked = quant.dequantize_k_cache(
-        native_quantized, quant.KVCacheLayout.V4_FP8Sparse
+    reference_blocked = quant.dequantize_k_cache(
+        reference_quantized, quant.KVCacheLayout.V4_FP8Sparse
     )
     dummy_table = torch.zeros((batch, 1), dtype=torch.int32, device=case.q.device)
     dummy_lengths = torch.full(
         (batch,), REMNANT_PAGE_SIZE, dtype=torch.int32, device=case.q.device
     )
-    reference_extra_indices = case.native_indices.clone()
-    positions = torch.arange(case.native_indices.shape[-1], device=case.q.device).view(
+    reference_extra_indices = case.reference_indices.clone()
+    positions = torch.arange(case.reference_indices.shape[-1], device=case.q.device).view(
         1, 1, -1
     )
     reference_extra_indices[positions >= case.extra_length.view(batch, 1, 1)] = -1
@@ -389,7 +389,7 @@ def make_remnant_reference_case(
         params,
         dummy_lengths,
         dummy_table,
-        native_blocked,
+        reference_blocked,
         reference_extra_indices,
         reference_extra_indices,
         None,

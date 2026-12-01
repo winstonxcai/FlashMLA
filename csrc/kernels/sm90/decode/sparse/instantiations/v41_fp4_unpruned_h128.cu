@@ -3,6 +3,6 @@
 namespace sm90::decode::sparse::fixed_width {
 template void
 run_flash_splitkv_mla_fp8_sparse_kernel<ModelType::V4, 128, false,
-                                      FP4DecodeMode::Native>(
+                                      FP4DecodeMode::Unpruned>(
     const SparseAttnDecodeParams &params);
 }

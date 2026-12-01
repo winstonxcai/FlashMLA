@@ -548,11 +548,11 @@ sparse_attn_decode_interface_impl(
 
     DecodeImplBase* impl;
     if constexpr (FP4_MODE != FP4DecodeMode::Stock) {
-      TORCH_CHECK(arch.is_sm90a(), "V4.1 FP4 Direct requires SM90a");
+      TORCH_CHECK(arch.is_sm90a(), "V4.1 FP4 decode requires SM90a");
       TORCH_CHECK(model_type == ModelType::V4 && have_extra_kcache,
-                  "FP4 Direct requires V4 SWA and a global FP4 cache");
+                  "FP4 decode requires V4 SWA and a global FP4 cache");
       TORCH_CHECK(topk % 64 == 0 && extra_topk % 64 == 0,
-                  "FP4 Direct index widths must be padded to 64");
+                  "FP4 decode index widths must be padded to 64");
       TORCH_CHECK(extra_page_block_size > 0 && extra_page_block_size % 64 == 0,
                   "FP4 page size must be a positive multiple of 64");
       TORCH_CHECK(
@@ -568,12 +568,12 @@ sparse_attn_decode_interface_impl(
       TORCH_CHECK(reinterpret_cast<uintptr_t>(extra_kv->data_ptr()) %
                           PackedFP4CacheFormat::ALIGNMENT ==
                       0,
-                  "FP4 Direct cache base must be 16-byte aligned; copy "
+                  "FP4 decode cache base must be 16-byte aligned; copy "
                   "storage-offset views into aligned storage");
       impl = new Decode_Sm90_FP4_Impl<FP4_MODE>();
     } else if constexpr (REMNANT) {
       TORCH_CHECK(arch.is_sm90a(),
-                  "Remnant direct decode currently requires SM90a");
+                  "Remnant decode currently requires SM90a");
       impl = new Decode_Sm90_Remnant_Impl();
     }
 #ifdef FLASHMLA_ENABLE_SM100
@@ -603,9 +603,9 @@ sparse_attn_decode_interface_impl(
 
 #ifdef FLASHMLA_ENABLE_READY_WAIT_CYCLES
     if (ready_wait_cycles_out != nullptr) {
-        TORCH_CHECK(!REMNANT, "ready-wait cycle capture is native-only");
+        TORCH_CHECK(!REMNANT, "ready-wait cycle capture is stock-only");
         TORCH_CHECK(arch.is_sm90a() && d_qk == 512 && d_v == 512 && h_q == 128,
-                    "ready-wait cycle capture requires native SM90 H128 D512");
+                    "ready-wait cycle capture requires stock SM90 H128 D512");
         const int ready_wait_blocks = (topk + 63) / 64 + (extra_topk + 63) / 64;
         *ready_wait_cycles_out = torch::full(
             {impl_meta.num_sm_parts, s_q, h_q / 64, ready_wait_blocks, 3},
@@ -648,7 +648,7 @@ sparse_attn_decode_interface_impl(
     };
 
     if constexpr (REMNANT) {
-        TORCH_CHECK(model_type == ModelType::V4, "Packed Direct requires V4 Native SWA bytes");
+        TORCH_CHECK(model_type == ModelType::V4, "Remnant requires stock V4 SWA bytes");
         params.remnant_values = remnant_values->data_ptr<uint8_t>();
         params.remnant_bitmaps = remnant_bitmaps->data_ptr<uint64_t>();
         params.remnant_scales = remnant_scales->data_ptr<uint8_t>();
@@ -808,7 +808,7 @@ sparse_attn_decode_fp4_interface(
         q, kv, indices, topk_length, attn_sink, metadata, splits, extra_kv,
         extra_indices, extra_topk_length, 512, sm_scale, std::string("V4"),
         std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
-  return sparse_attn_decode_interface_impl<false, FP4DecodeMode::Native>(
+  return sparse_attn_decode_interface_impl<false, FP4DecodeMode::Unpruned>(
       q, kv, indices, topk_length, attn_sink, metadata, splits, extra_kv,
       extra_indices, extra_topk_length, 512, sm_scale, std::string("V4"),
       std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt);

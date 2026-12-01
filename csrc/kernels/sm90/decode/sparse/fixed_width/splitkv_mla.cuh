@@ -1612,7 +1612,7 @@ void KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::run(
           params.stride_extra_kv_row ==
               (FP4_MODE == FP4DecodeMode::Packed
                    ? PackedFP4CacheFormat::BYTES_PER_TOKEN
-                   : (FP4_MODE == FP4DecodeMode::Native
+                   : (FP4_MODE == FP4DecodeMode::Unpruned
                           ? KVCacheFormat<ModelType::V41_FP4>::BYTES_PER_TOKEN
                           : BYTES_PER_TOKEN)),
           "Each page block in extra KV cache must be contiguous for head64 "
