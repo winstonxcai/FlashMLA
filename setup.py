@@ -67,6 +67,7 @@ flashmla_sources = [
     "csrc/kernels/sm90/remnant.cu",
     # API
     "csrc/api/api.cpp",
+    "csrc/api/remnant.cpp",
     "csrc/api/sparse_prefill.cpp",
     "csrc/api/sparse_decode.cpp",
     "csrc/api/dense_fwd.cpp",

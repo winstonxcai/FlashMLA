@@ -116,15 +116,16 @@ struct SparseAttnDecodeParams {
     // Remnant's persistent C4 records. These are used only by the dedicated
     // SM90 MODEL1 entry point; the stock extra_kv ABI remains unchanged.
     uint8_t* __restrict__ remnant_values;   // [pages, page_size, 256]
-    uint64_t* __restrict__ remnant_bitmaps; // [pages, page_size, 8]
+    const uint8_t* __restrict__ remnant_bitmaps; // byte address of [pages, page_size, 8] uint64
     uint8_t* __restrict__ remnant_scales;   // [pages, page_size, 8]
     int* __restrict__ remnant_raw_indices;  // [b, s_q, extra_topk]
     float* __restrict__ remnant_freqs;      // [position*4*32 + pair, real/imag]
-    int remnant_num_pages, remnant_page_size;
-    int stride_remnant_values_page, stride_remnant_values_row;
-    int stride_remnant_bitmaps_page, stride_remnant_bitmaps_row;
-    int stride_remnant_scales_page, stride_remnant_scales_row;
-    int stride_remnant_raw_indices_b, stride_remnant_raw_indices_s_q;
+    int remnant_page_size;
+    int64_t remnant_num_slots, remnant_frequency_rows;
+    int64_t stride_remnant_values_page, stride_remnant_values_row;
+    int64_t stride_remnant_bitmaps_page_bytes, stride_remnant_bitmaps_row_bytes;
+    int64_t stride_remnant_scales_page, stride_remnant_scales_row;
+    int64_t stride_remnant_raw_indices_b, stride_remnant_raw_indices_s_q;
 
 #ifdef FLASHMLA_ENABLE_READY_WAIT_CYCLES
     // Native-only debug output; omitted from ordinary performance builds.

@@ -1,8 +1,10 @@
 // Author: Winston Cai.
 // SM90 persistent cache writers and direct paged attention for DeepSeek V4/V4.1.
+#include "api/remnant.h"
+#include "remnant_attention.h"
+
 #include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
-#include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -41,9 +43,10 @@ __device__ float from_fp4(unsigned code) {
 }
 
 __device__ uint8_t to_fp4(float scaled) {
+  if (isnan(scaled)) return 0;
   const float a = fminf(fabsf(scaled), 6.f);
   const int mag =
-      isnan(scaled) ? 0 : (a > .25f) + (a >= .75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.f);
+      (a > .25f) + (a >= .75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.f);
   return mag | ((__float_as_uint(scaled) >> 28) & 8);
 }
 
@@ -181,10 +184,12 @@ __global__ void store_fp4_kernel(
                 : __fsub_rn(__fmul_rn(re, f[0]), __fmul_rn(im, f[1])));
   }
   float amax = fabsf(v);
-  const unsigned bad = __ballot_sync(0xffffffff, !isfinite(v));
+  const unsigned nan_lanes = __ballot_sync(0xffffffff, isnan(v));
   for (int step = 8; step > 0; step /= 2)
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, step, 16));
-  const float s = (bad & (0xffffu << (d & 16))) ? CUDART_NAN_F : fminf(448.f, fmaxf(1.f / 512.f, amax * (1.f / 6.f)));
+  // Only NaN poisons a group. Infinite magnitudes saturate the E4M3 scale.
+  const bool has_nan = nan_lanes & (0xffffu << (d & 16));
+  const float s = has_nan ? CUDART_NAN_F : fminf(448.f, fmaxf(1.f / 512.f, __fdiv_rn(amax, 6.f)));
   const uint8_t scale = __nv_fp8_e4m3(s).__x;
   const float real_scale = from_fp8(scale);
   const uint8_t code = to_fp4(__fdiv_rn(v, real_scale));
@@ -234,10 +239,12 @@ struct Attention {
   const float* freqs;
   int64_t frequency_rows;
   const float* sink;
-  float scale;
+  float scale_log2e;
   int keep;
   bf16* out;
   float* lse;
+  int splits;
+  float* partials;  // Optional FP32 [query_head,split,512 numerator values + maximum + sum].
 };
 
 __device__ float read_swa(const uint8_t* page, int64_t size, int64_t row, int d) {
@@ -252,136 +259,223 @@ __device__ float read_swa(const uint8_t* page, int64_t size, int64_t row, int d)
   return rounded_bf16(ldexpf(from_fp8(data[d]), int(scale) - 127));
 }
 
-constexpr int warps = 8;
+namespace attention_math = flashmla::remnant;
+
+constexpr int attention_warps = 16;
+constexpr int rows_per_warp = attention_math::attention_tile / attention_warps;
+
 template <bool C4>
-__global__ void attention_kernel(Attention p) {
+__device__ __forceinline__ float load_attention_row(
+    const Attention& p, int64_t b, int64_t s, bool local, int64_t i, int64_t length,
+    const float (&query)[16], float (&kv)[16]) {
+  if (i >= length) return -CUDART_INF_F;
+  const int lane = threadIdx.x & 31;
+  const int64_t slot = local ? p.local.row(b, s)[i] : p.selected.row(b, s)[i];
+  const Region& region = local ? p.swa : p.extra;
+  if (!attention_math::valid_slot(slot, region.pages, region.page_size, !C4 && !local)) return -CUDART_INF_F;
+  int64_t position = 0;
+  if (C4 && !local) {
+    position = int64_t(p.raw.row(b, s)[i]) * 4;
+    if (position < 0 || position >= p.frequency_rows) return -CUDART_INF_F;
+  }
+  const int64_t row = slot % region.page_size;
+  const uint8_t* page = region.data + (slot / region.page_size) * region.page_stride;
+  const uint8_t* data = nullptr;
+  const uint8_t* scales = nullptr;
+  const uint64_t* bitmap = nullptr;
+  unsigned long long word = 0;
+  int prefix = 0;
+  if (!local) {
+    if constexpr (C4) {
+      data = page + row * p.keep;
+      scales = p.scales + slot * 8;
+      bitmap = p.bitmap + slot * 8;
+    } else {
+      const int data_bytes = p.keep / 2 + 64;
+      data = page + row * data_bytes;
+      scales = page + region.page_size * data_bytes + row * 32;
+      bitmap = reinterpret_cast<const uint64_t*>(data + p.keep / 2);
+    }
+    if (lane < 8) word = bitmap[lane];
+    const int count = __popcll(word);
+    prefix = count;
+#pragma unroll
+    for (int delta = 1; delta < 8; delta *= 2) {
+      const int previous = __shfl_up_sync(0xffffffff, prefix, delta);
+      if (lane >= delta) prefix += previous;
+    }
+    prefix -= count;
+  }
+  float partial = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int d = j * 32 + lane;
+    float v;
+    if (local) {
+      v = read_swa(page, region.page_size, row, d);
+    } else {
+      const unsigned long long bits = __shfl_sync(0xffffffff, word, j / 2);
+      const int base = __shfl_sync(0xffffffff, prefix, j / 2);
+      const int bit = 63 - d % 64;
+      const bool keep = (bits >> bit) & 1;
+      const int rank = base + (bit == 63 ? 0 : __popcll(bits >> (bit + 1)));
+      v = 0.f;
+      if (keep && rank < p.keep) {
+        if constexpr (C4) {
+          v = rounded_bf16(ldexpf(from_fp8(data[rank]), int(scales[d / 64]) - 127));
+        } else {
+          const unsigned code = (data[rank / 2] >> (4 * (rank & 1))) & 15;
+          v = rounded_bf16(from_fp4(code) * from_fp8(scales[d / 16]));
+        }
+      }
+      if constexpr (C4) {
+        if (j >= 14) {
+          const float partner = __shfl_xor_sync(0xffffffff, v, 1);
+          const float* f = p.freqs + position * 64 + ((d - 448) & ~1);
+          v = rounded_bf16((d & 1) ? fmaf(partner, f[1], v * f[0]) : fmaf(v, f[0], -partner * f[1]));
+        }
+      }
+    }
+    kv[j] = v;
+    partial = fmaf(query[j], v, partial);
+  }
+#pragma unroll
+  for (int delta = 16; delta; delta /= 2)
+    partial += __shfl_down_sync(0xffffffff, partial, delta);
+  return __shfl_sync(0xffffffff, partial, 0) * p.scale_log2e;
+}
+
+// Finish a whole query after merging all unnormalized FP32 contributions. The sink is used only for output.
+__device__ float finish_attention(const Attention& p, int64_t qh, float maximum, float sum) {
+  const int64_t h = qh % p.heads;
+  const int64_t s = qh / p.heads % p.queries;
+  const int64_t b = qh / (p.heads * p.queries);
+  const float lse = sum ? maximum / attention_math::log2e + logf(sum) : CUDART_INF_F;
+  p.lse[(b * p.heads + h) * p.queries + s] = lse;
+  if (!sum) return 0.f;
+  const float sink_weight = p.sink ? exp2f(p.sink[h] * attention_math::log2e - maximum) : 0.f;
+  return 1.f / (sum + sink_weight);
+}
+
+template <bool C4>
+__global__ __launch_bounds__(attention_warps * 32) void attention_kernel(Attention p) {
   const int64_t qh = blockIdx.x;
+  const int split = blockIdx.y;
   const int64_t h = qh % p.heads, s = qh / p.heads % p.queries;
   const int64_t b = qh / (p.heads * p.queries);
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x / 32;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
   const bf16* qrow = p.q + b * p.batch_stride + s * p.query_stride + h * p.head_stride;
   float query[16], accum[16] = {};
 #pragma unroll
   for (int j = 0; j < 16; ++j)
     query[j] = __bfloat162float(qrow[j * 32 + lane]);
-  const int64_t local_len = p.local.length(b, s);
-  const int64_t selected_len = p.selected.length(b, s);
-  float maximum = -CUDART_INF_F, sum = 0.f;
-  for (int64_t k = warp; k < local_len + selected_len; k += warps) {
-    const bool local = k < local_len;
-    const int64_t i = local ? k : k - local_len;
-    const int64_t slot = local ? p.local.row(b, s)[i] : p.selected.row(b, s)[i];
-    const Region& region = local ? p.swa : p.extra;
-    if (slot < 0 || slot / region.page_size >= region.pages) continue;
-    int64_t position = 0;
-    if (C4 && !local) {
-      position = int64_t(p.raw.row(b, s)[i]) * 4;
-      if (position < 0 || position >= p.frequency_rows) continue;
-    }
-    const int64_t row = slot % region.page_size;
-    const uint8_t* page = region.data + (slot / region.page_size) * region.page_stride;
-    const uint8_t* data = nullptr;
-    const uint8_t* scales = nullptr;
-    const uint64_t* bitmap = nullptr;
-    unsigned long long word = 0;
-    int prefix = 0;
-    if (!local) {
-      if constexpr (C4) {
-        data = page + row * p.keep;
-        scales = p.scales + slot * 8;
-        bitmap = p.bitmap + slot * 8;
-      } else {
-        const int data_bytes = p.keep / 2 + 64;
-        data = page + row * data_bytes;
-        scales = page + region.page_size * data_bytes + row * 32;
-        bitmap = reinterpret_cast<const uint64_t*>(data + p.keep / 2);
-      }
-      if (lane < 8) word = bitmap[lane];
-      const int count = __popcll(word);
-      prefix = count;
+
+  const int64_t local_len = p.local.length(b, s), selected_len = p.selected.length(b, s);
+  // Start history on a fresh tile, as stock FlashMLA does after its last SWA tile.
+  const int64_t local_tiles = attention_math::tile_count(local_len);
+  const int64_t tiles = local_tiles + attention_math::tile_count(selected_len);
+  const int64_t begin = attention_math::split_begin(tiles, split, p.splits);
+  const int64_t end = attention_math::split_begin(tiles, split + 1, p.splits);
+  __shared__ float scores[attention_math::attention_tile], operands[attention_math::attention_tile];
+  __shared__ float old_weight, inverse;
+  // Warp zero carries the partition maximum and denominator across tiles.
+  float maximum = -1.e30f, sum = 0.f;  // Same finite initial maximum as stock SM90.
+  for (int64_t tile = begin; tile < end; ++tile) {
+    const bool local = tile < local_tiles;
+    const int64_t first = (local ? tile : tile - local_tiles) * attention_math::attention_tile;
+    float kv[rows_per_warp][16];
 #pragma unroll
-      for (int delta = 1; delta < 8; delta *= 2) {
-        const int previous = __shfl_up_sync(0xffffffff, prefix, delta);
-        if (lane >= delta) prefix += previous;
-      }
-      prefix -= count;
+    for (int k = 0; k < rows_per_warp; ++k) {
+      const int row = k * attention_warps + warp;
+      const float score = load_attention_row<C4>(
+          p, b, s, local, first + row, local ? local_len : selected_len, query, kv[k]);
+      if (lane == 0) scores[row] = score;
     }
-    float kv[16], partial = 0.f;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-      const int d = j * 32 + lane;
-      float v;
-      if (local) {
-        v = read_swa(page, region.page_size, row, d);
-      } else {
-        const unsigned long long bits = __shfl_sync(0xffffffff, word, j / 2);
-        const int base = __shfl_sync(0xffffffff, prefix, j / 2);
-        const int bit = 63 - d % 64;
-        const bool keep = (bits >> bit) & 1;
-        const int rank = base + (bit == 63 ? 0 : __popcll(bits >> (bit + 1)));
-        v = 0.f;
-        if (keep && rank < p.keep) {
-          if constexpr (C4) {
-            v = rounded_bf16(ldexpf(from_fp8(data[rank]), int(scales[d / 64]) - 127));
-          } else {
-            const unsigned code = (data[rank / 2] >> (4 * (rank & 1))) & 15;
-            v = rounded_bf16(from_fp4(code) * from_fp8(scales[d / 16]));
-          }
-        }
-        if constexpr (C4) {
-          if (j >= 14) {
-            const float partner = __shfl_xor_sync(0xffffffff, v, 1);
-            const float* f = p.freqs + position * 64 + ((d - 448) & ~1);
-            v = rounded_bf16((d & 1) ? fmaf(partner, f[1], v * f[0]) : fmaf(v, f[0], -partner * f[1]));
-          }
-        }
+    __syncthreads();
+    if (warp == 0) {
+      float next = fmaxf(scores[lane], scores[lane + 32]);
+      for (int delta = 16; delta > 0; delta /= 2)
+        next = fmaxf(next, __shfl_xor_sync(0xffffffff, next, delta));
+      next = fmaxf(maximum, next);
+      const float rescale = attention_math::exponent_weight(maximum, next);
+      const auto a = attention_math::attention_probability(scores[lane], next);
+      const auto b_weight = attention_math::attention_probability(scores[lane + 32], next);
+      operands[lane] = a.value_operand;
+      operands[lane + 32] = b_weight.value_operand;
+      float tile_sum = a.normalizer + b_weight.normalizer;
+      for (int delta = 16; delta > 0; delta /= 2)
+        tile_sum += __shfl_down_sync(0xffffffff, tile_sum, delta);
+      if (lane == 0) {
+        sum = fmaf(sum, rescale, tile_sum);
+        old_weight = rescale;
       }
-      kv[j] = v;
-      partial = fmaf(query[j], v, partial);
+      maximum = next;
     }
-#pragma unroll
-    for (int delta = 16; delta; delta /= 2)
-      partial += __shfl_down_sync(0xffffffff, partial, delta);
-    const float score = __shfl_sync(0xffffffff, partial, 0) * p.scale;
-    const float next = fmaxf(maximum, score);
-    const float old_weight = expf(maximum - next), new_weight = expf(score - next);
+    __syncthreads();
 #pragma unroll
     for (int j = 0; j < 16; ++j)
-      accum[j] = fmaf(kv[j], new_weight, accum[j] * old_weight);
-    sum = fmaf(sum, old_weight, new_weight);
-    maximum = next;
+      accum[j] *= old_weight;
+#pragma unroll
+    for (int k = 0; k < rows_per_warp; ++k) {
+      const float operand = operands[k * attention_warps + warp];
+      // Invalid rows have zero weight and load no KV bytes.
+      if (operand != 0.f) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+          accum[j] = fmaf(kv[k][j], operand, accum[j]);
+      }
+    }
+    __syncthreads();
   }
-  __shared__ float partials[warps][dim];
-  __shared__ float maxima[warps], sums[warps], weights[warps], inverse;
-  if (lane == 0) {
-    maxima[warp] = maximum;
-    sums[warp] = sum;
-  }
+  __shared__ float warp_numerators[attention_warps][dim];
 #pragma unroll
   for (int j = 0; j < 16; ++j)
-    partials[warp][j * 32 + lane] = accum[j];
-  __syncthreads();
+    warp_numerators[warp][j * 32 + lane] = accum[j];
+  float* partial = p.partials ? p.partials + (qh * p.splits + split) * (dim + 2) : nullptr;
   if (threadIdx.x == 0) {
-    float m = -CUDART_INF_F;
-    for (int w = 0; w < warps; ++w)
-      m = fmaxf(m, maxima[w]);
-    float valid_sum = 0;
-    for (int w = 0; w < warps; ++w) {
-      weights[w] = sums[w] ? expf(maxima[w] - m) : 0.f;
-      valid_sum += weights[w] * sums[w];
+    if (partial) {
+      partial[dim] = sum ? maximum : -CUDART_INF_F;
+      partial[dim + 1] = sum;
+    } else {
+      inverse = finish_attention(p, qh, maximum, sum);
     }
-    // FlashMLA reports the sink-free LSE (+inf for a query without keys).
-    const float lse = valid_sum ? m + logf(valid_sum) : CUDART_INF_F;
-    p.lse[(b * p.heads + h) * p.queries + s] = lse;
-    inverse = valid_sum ? 1.f / valid_sum : 0.f;
-    if (p.sink && valid_sum) inverse /= (1.f + expf(p.sink[h] - lse));
+  }
+  __syncthreads();
+  const int d = threadIdx.x;
+  static_assert(attention_warps * 32 == dim);
+  float numerator = 0.f;
+#pragma unroll
+  for (int w = 0; w < attention_warps; ++w)
+    numerator += warp_numerators[w][d];
+  if (partial)
+    partial[d] = numerator;
+  else
+    p.out[qh * dim + d] = __float2bfloat16_rn(numerator * inverse);
+}
+
+__global__ void attention_combine_kernel(Attention p) {
+  const int64_t qh = blockIdx.x;
+  const float* partials = p.partials + qh * p.splits * (dim + 2);
+  __shared__ float weights[attention_math::max_attention_splits], inverse;
+  if (threadIdx.x < 32) {
+    const int split = threadIdx.x;
+    const float* partial = split < p.splits ? partials + split * (dim + 2) : nullptr;
+    const float m = partial ? partial[dim] : -CUDART_INF_F;
+    float maximum = m;
+    for (int delta = 16; delta > 0; delta /= 2)
+      maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, delta));
+    const float w = attention_math::exponent_weight(m, maximum);
+    if (partial) weights[split] = w;
+    float sum = partial ? w * partial[dim + 1] : 0.f;
+    for (int delta = 16; delta > 0; delta /= 2)
+      sum += __shfl_down_sync(0xffffffff, sum, delta);
+    if (split == 0) inverse = finish_attention(p, qh, maximum, sum);
   }
   __syncthreads();
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
     float result = 0.f;
-    for (int w = 0; w < warps; ++w)
-      result = fmaf(weights[w], partials[w][d], result);
+    for (int split = 0; split < p.splits; ++split)
+      result = fmaf(weights[split], partials[split * (dim + 2) + d], result);
     p.out[qh * dim + d] = __float2bfloat16_rn(result * inverse);
   }
 }
@@ -425,6 +519,9 @@ void check_c4_planes(
       bitmap.sizes().equals(plane_shape) && bitmap.scalar_type() == at::kUInt64 && bitmap.is_contiguous(),
       "C4 bitmaps must be contiguous uint64 [pages,page_size,8]");
   TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(bitmap.data_ptr()) % alignof(uint64_t) == 0,
+      "C4 bitmap storage must be aligned for uint64 loads and stores");
+  TORCH_CHECK(
       scales.sizes().equals(plane_shape) && scales.scalar_type() == at::kByte && scales.is_contiguous(),
       "C4 scales must be contiguous uint8 [pages,page_size,8]");
 }
@@ -451,6 +548,7 @@ void store_c4(
       weight.numel() == dim && weight.scalar_type() == at::kFloat && weight.is_contiguous(),
       "C4 norm weights must contain 512 contiguous float32 values");
   TORCH_CHECK(std::isfinite(eps) && eps > 0, "C4 RMSNorm epsilon must be positive and finite");
+  flashmla::remnant::check_c4_destination_count(latent, loc, decode);
   const int64_t rows = latent.size(0);
   TORCH_CHECK(
       plan.scalar_type() == at::kInt && plan.is_contiguous() && plan.numel() == rows * 4,
@@ -577,9 +675,7 @@ std::tuple<Tensor, Tensor> attention(
   check_sm90(q);
   const c10::cuda::CUDAGuard guard(q.device());
   check_count(n);
-  TORCH_CHECK(
-      q.dim() == 4 && q.size(3) == dim && q.stride(3) == 1 && q.scalar_type() == at::kBFloat16,
-      "queries must be BF16 [batch,queries,heads,512] with contiguous coordinates");
+  flashmla::remnant::check_query(q);
   TORCH_CHECK(std::isfinite(scale), "attention scale must be finite");
   Attention p{};
   p.q = reinterpret_cast<const bf16*>(q.data_ptr());
@@ -591,7 +687,7 @@ std::tuple<Tensor, Tensor> attention(
   p.swa = byte_region(q, swa, 584);
   p.local = indices(q, swa_ids, swa_lengths);
   p.selected = indices(q, extra_ids, extra_lengths);
-  p.scale = float(scale);
+  p.scale_log2e = float(scale) * attention_math::log2e;
   p.keep = int(n);
   const bool c4 = bitmap.has_value();
   TORCH_CHECK(
@@ -623,46 +719,38 @@ std::tuple<Tensor, Tensor> attention(
         "attention sink must be a contiguous float32 vector per head");
     p.sink = sink->data_ptr<float>();
   }
-  Tensor out = at::empty(q.sizes(), q.options());
-  Tensor lse = at::empty({q.size(0), p.heads, p.queries}, q.options().dtype(at::kFloat));
+  auto [out, lse] = flashmla::remnant::attention_outputs(q);
   p.out = reinterpret_cast<bf16*>(out.data_ptr());
   p.lse = lse.data_ptr<float>();
   const int64_t blocks = q.numel() / dim;
   check_grid(blocks);
   if (blocks) {
     const auto stream = at::cuda::getCurrentCUDAStream();
+    const int sm_count = at::cuda::getDeviceProperties(q.get_device())->multiProcessorCount;
+    p.splits = attention_math::attention_splits(blocks, p.local.width, p.selected.width, sm_count);
+    Tensor partials;
+    if (p.splits > 1) {
+      // Only underfilled launches split. At most one FP32 partial row per SM is allocated.
+      partials = at::empty({blocks, p.splits, dim + 2}, q.options().dtype(at::kFloat));
+      p.partials = partials.data_ptr<float>();
+    }
+    const dim3 grid(static_cast<unsigned>(blocks), p.splits);
     if (c4)
-      attention_kernel<true><<<blocks, warps * 32, 0, stream>>>(p);
+      attention_kernel<true><<<grid, attention_warps * 32, 0, stream>>>(p);
     else
-      attention_kernel<false><<<blocks, warps * 32, 0, stream>>>(p);
+      attention_kernel<false><<<grid, attention_warps * 32, 0, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (p.splits > 1) {
+      attention_combine_kernel<<<blocks, 256, 0, stream>>>(p);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
   }
   return {out, lse};
 }
 }  // namespace
 
-// SGLang AOT and the standalone Python package can load into one process.
-// The first loaded copy owns the shared operators for that process.
-TORCH_LIBRARY_FRAGMENT(flashmla_remnant, m) {
-  if (c10::Dispatcher::singleton().findSchema({"flashmla_remnant::attention", ""})) return;
-  m.def(
-      "store_c4(Tensor latent, Tensor weight, float eps, Tensor plan, Tensor locations, bool decode, "
-      "Tensor(a!) values, Tensor(b!) bitmap, Tensor(c!) scales) -> ()");
-  m.def(
-      "store_fp4(Tensor x, Tensor locations, Tensor(a!) cache, int page_size, int keep_count, "
-      "Tensor? freqs) -> ()");
-  m.def(
-      "attention(Tensor q, Tensor swa, Tensor swa_ids, Tensor? swa_lengths, Tensor extra_ids, "
-      "Tensor? extra_lengths, Tensor extra, Tensor? bitmap, Tensor? scales, Tensor? raw_ids, "
-      "Tensor? freqs, Tensor? sink, float scale, int keep_count) -> (Tensor, Tensor)");
-}
-
-TORCH_LIBRARY_IMPL(flashmla_remnant, CUDA, m) {
-  if (c10::Dispatcher::singleton()
-          .findSchemaOrThrow("flashmla_remnant::attention", "")
-          .hasKernelForDispatchKey(c10::DispatchKey::CUDA))
-    return;
-  m.impl("store_c4", TORCH_FN(store_c4));
-  m.impl("store_fp4", TORCH_FN(store_fp4));
-  m.impl("attention", TORCH_FN(attention));
+TORCH_LIBRARY_IMPL(FLASHMLA_REMNANT_NAMESPACE, CUDA, m) {
+  m.impl("remnant_store_c4", TORCH_FN(store_c4));
+  m.impl("remnant_store_fp4", TORCH_FN(store_fp4));
+  m.impl("remnant_attention", TORCH_FN(attention));
 }

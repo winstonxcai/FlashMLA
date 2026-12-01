@@ -3,7 +3,9 @@
 #pragma once
 
 #include "splitkv_mla.h"
+#include "remnant_indices.h"
 
+#include <cstring>
 #include <cuda_fp8.h>
 #include <math_constants.h>
 #include <cutlass/barrier.h>
@@ -191,6 +193,43 @@ __device__ __forceinline__ uint8_t remnant_register_byte(
     return static_cast<uint8_t>(word >> ((byte_index & 3) * 8));
 }
 
+// Caller-owned byte pages can have an odd storage offset or a padded page
+// stride. Select the transaction width from the actual address of this row.
+__device__ __forceinline__ uint2 load_cache_bytes8(const void *address) {
+    if ((reinterpret_cast<uintptr_t>(address) & 7) == 0)
+        return __ldg(static_cast<const uint2 *>(address));
+    const auto *bytes = static_cast<const uint8_t *>(address);
+    uint2 words{};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        words.x |= uint32_t(__ldg(bytes + i)) << (8 * i);
+        words.y |= uint32_t(__ldg(bytes + 4 + i)) << (8 * i);
+    }
+    return words;
+}
+
+__device__ __forceinline__ uint64_t load_bitmap_word(const uint8_t *bytes) {
+    const uint2 words = load_cache_bytes8(bytes);
+    return uint64_t(words.x) | (uint64_t(words.y) << 32);
+}
+
+template <typename T, L2PrefetchHint Hint = L2PrefetchHint::B128>
+__device__ __forceinline__ T load_cache_bytes16(const void *address) {
+    static_assert(sizeof(T) == 16);
+    if ((reinterpret_cast<uintptr_t>(address) & 15) == 0) {
+        if constexpr (std::is_same_v<T, uint4>)
+            return __ldg(static_cast<const uint4 *>(address));
+        else
+            return load_128b_from_gmem<T, L1CacheHint::EVICT_LAST, Hint>(address);
+    }
+    const auto *bytes = static_cast<const uint8_t *>(address);
+    const uint2 lo = load_cache_bytes8(bytes), hi = load_cache_bytes8(bytes + 8);
+    const uint4 packed{lo.x, lo.y, hi.x, hi.y};
+    T value;
+    memcpy(&value, &packed, sizeof(value));
+    return value;
+}
+
 template <typename Plan>
 __device__ __forceinline__ void prepare_remnant_row(
     const SparseAttnDecodeParams &params,
@@ -214,20 +253,7 @@ __device__ __forceinline__ void prepare_remnant_row(
             + row_index * params.stride_remnant_values_row;
         for (int offset = 0; offset < 64; offset += 16) {
             const uint8_t *src = gvalues + value_group * 64 + offset;
-            uint4 chunk;
-            // The external record is 328 B, so successive rows alternate
-            // between 16-byte alignment and an 8-byte offset.  Keep the
-            // coalesced 128-bit path for aligned rows and use two aligned
-            // 64-bit transactions for the other half rather than issuing a
-            // misaligned uint4 load.
-            if ((reinterpret_cast<uintptr_t>(src) & 0xf) == 0) {
-                chunk = __ldg(reinterpret_cast<const uint4 *>(src));
-            } else {
-                const uint2 lo = __ldg(reinterpret_cast<const uint2 *>(src));
-                const uint2 hi = __ldg(reinterpret_cast<const uint2 *>(src + 8));
-                chunk = uint4{lo.x, lo.y, hi.x, hi.y};
-            }
-            *reinterpret_cast<uint4 *>(values + value_group * 64 + offset) = chunk;
+            *reinterpret_cast<uint4 *>(values + value_group * 64 + offset) = load_cache_bytes16<uint4>(src);
         }
     }
 
@@ -241,18 +267,18 @@ __device__ __forceinline__ void prepare_remnant_row(
 #endif
         uint16_t *prefix = plan.remnant.rank_prefix[buf_idx] + row_slot * Plan::PREFIX_STRIDE;
         uint8_t *scales = plan.remnant.scales[buf_idx] + row_slot * 8;
-        const uint64_t *gbitmap = params.remnant_bitmaps
-            + block_index * params.stride_remnant_bitmaps_page
-            + row_index * params.stride_remnant_bitmaps_row;
-        const uint8_t *gscales = params.remnant_scales
+        const uint8_t *gbitmap = valid ? params.remnant_bitmaps
+            + block_index * params.stride_remnant_bitmaps_page_bytes
+            + row_index * params.stride_remnant_bitmaps_row_bytes : nullptr;
+        const uint8_t *gscales = valid ? params.remnant_scales
             + block_index * params.stride_remnant_scales_page
-            + row_index * params.stride_remnant_scales_row;
+            + row_index * params.stride_remnant_scales_row : nullptr;
         prefix[0] = 0;
 #ifdef E009_H64_REGISTER_PREFIX
         int prefix_count = 0;
 #endif
         for (int word = 0; word < 8; ++word) {
-            uint64_t bits = valid ? __ldg(gbitmap + word) : 0ULL;
+            uint64_t bits = valid ? load_bitmap_word(gbitmap + word * sizeof(uint64_t)) : 0ULL;
 #ifdef E009_H64_BITMAP_TRANSPOSE
             bitmap[word * 32] = bits;
 #else
@@ -362,9 +388,8 @@ __device__ __forceinline__ RemnantEightWord prepare_remnant_eight(
     const SparseAttnDecodeParams &p, Plan &s, int buf, int token, int page, int row,
     bool valid, int lane) {
     int word=lane/4;
-    const uint64_t *bitmap=p.remnant_bitmaps+page*p.stride_remnant_bitmaps_page
-                          +row*p.stride_remnant_bitmaps_row+word;
-    uint64_t keep=valid?__ldg(bitmap):0;
+    uint64_t keep = valid ? load_bitmap_word(p.remnant_bitmaps + page * p.stride_remnant_bitmaps_page_bytes
+                                + row * p.stride_remnant_bitmaps_row_bytes + word * sizeof(uint64_t)) : 0;
     int count=__popcll(keep),scan=count;
     #pragma unroll
     for(int distance=1;distance<=4;distance*=2) {
@@ -375,14 +400,7 @@ __device__ __forceinline__ RemnantEightWord prepare_remnant_eight(
     if(word==0 && valid) {
         const uint8_t *ptr=p.remnant_scales+page*p.stride_remnant_scales_page
                           +row*p.stride_remnant_scales_row;
-        if((reinterpret_cast<uintptr_t>(ptr)&7)==0) codes=__ldg(reinterpret_cast<const uint2*>(ptr));
-        else {
-            #pragma unroll
-            for(int j=0;j<4;++j) {
-                codes.x|=uint32_t(__ldg(ptr+j))<<(j*8);
-                codes.y|=uint32_t(__ldg(ptr+j+4))<<(j*8);
-            }
-        }
+        codes = load_cache_bytes8(ptr);
     }
     codes.x=__shfl_sync(0xffffffff,codes.x,lane%4);
     codes.y=__shfl_sync(0xffffffff,codes.y,lane%4);
@@ -393,14 +411,7 @@ __device__ __forceinline__ RemnantEightWord prepare_remnant_eight(
         #pragma unroll 1
         for(int offset=0;offset<32;offset+=16) {
             const uint8_t *ptr=global+word*32+offset;
-            uint4 chunk;
-            if((reinterpret_cast<uintptr_t>(ptr)&15)==0) chunk=__ldg(reinterpret_cast<const uint4*>(ptr));
-            else {
-                uint2 a=__ldg(reinterpret_cast<const uint2*>(ptr));
-                uint2 b=__ldg(reinterpret_cast<const uint2*>(ptr+8));
-                chunk=uint4{a.x,a.y,b.x,b.y};
-            }
-            *reinterpret_cast<uint4*>(local+word*32+offset)=chunk;
+            *reinterpret_cast<uint4*>(local+word*32+offset) = load_cache_bytes16<uint4>(ptr);
         }
     }
     if(word==0) *reinterpret_cast<uint4*>(local+256)=uint4{0,0,0,0};
@@ -799,12 +810,12 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
             int start_head_idx = head_block_idx*BLOCK_M;
             int num_valid_seq_q = min(params.h_q - start_head_idx, BLOCK_M);
             if (args.is_no_split) {
-                bf16* o_ptr = (bf16*)params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + start_head_idx*params.stride_o_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_h_q, 1)
+                bf16* o_ptr = (bf16*)params.out + int64_t(batch_idx)*params.stride_o_b + int64_t(s_q_idx)*params.stride_o_s_q + int64_t(start_head_idx)*params.stride_o_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_h_q, 1)
                 Tensor gO = make_tensor(make_gmem_ptr(o_ptr), make_layout(
                     Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
                     make_stride(params.stride_o_h_q, _1{})
                 ));
-                float* gSoftmaxLse = (float*)params.lse + batch_idx*params.stride_lse_b + s_q_idx*params.stride_lse_s_q + start_head_idx;	// (BLOCK_M) : (1)
+                float* gSoftmaxLse = (float*)params.lse + int64_t(batch_idx)*params.stride_lse_b + int64_t(s_q_idx)*params.stride_lse_s_q + start_head_idx;	// (BLOCK_M) : (1)
 
                 store_o<true>(rO, gO, sOBuf, sOAccumBuf, plan, o_scales, tma_params, batch_idx, s_q_idx, head_block_idx, num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
 
@@ -818,8 +829,8 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
             } else {
                 int n_split_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_split_idx : 0;
                 int split_idx = __ldg(params.num_splits_ptr+batch_idx) + n_split_idx;
-                float* oaccum_ptr = (float*)params.o_accum + split_idx*params.stride_o_accum_split + s_q_idx*params.stride_o_accum_s_q + start_head_idx*params.stride_o_accum_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_accum_h_q, 1)
-                float* gSoftmaxLseAccum = (float*)params.lse_accum + split_idx*params.stride_lse_accum_split + s_q_idx*params.stride_lse_accum_s_q + start_head_idx;	// (BLOCK_M) : (1)
+                float* oaccum_ptr = (float*)params.o_accum + int64_t(split_idx)*params.stride_o_accum_split + int64_t(s_q_idx)*params.stride_o_accum_s_q + int64_t(start_head_idx)*params.stride_o_accum_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_accum_h_q, 1)
+                float* gSoftmaxLseAccum = (float*)params.lse_accum + int64_t(split_idx)*params.stride_lse_accum_split + int64_t(s_q_idx)*params.stride_lse_accum_s_q + start_head_idx;	// (BLOCK_M) : (1)
                 Tensor gOAccum = make_tensor(make_gmem_ptr(oaccum_ptr), make_layout(
                     Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
                     make_stride(params.stride_o_accum_h_q, _1{})
@@ -913,7 +924,7 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
             int start_head_idx = head_block_idx*BLOCK_M;
             int num_valid_seq_q = min(params.h_q - start_head_idx, BLOCK_M);
             if (args.is_no_split) {
-                bf16* o_ptr = (bf16*)params.out + batch_idx*params.stride_o_b + s_q_idx*params.stride_o_s_q + start_head_idx*params.stride_o_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_h_q, 1)
+                bf16* o_ptr = (bf16*)params.out + int64_t(batch_idx)*params.stride_o_b + int64_t(s_q_idx)*params.stride_o_s_q + int64_t(start_head_idx)*params.stride_o_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_h_q, 1)
                 Tensor gO = make_tensor(make_gmem_ptr(o_ptr), make_layout(
                     Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
                     make_stride(params.stride_o_h_q, _1{})
@@ -925,7 +936,7 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
             } else {
                 int n_split_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_split_idx : 0;
                 int split_idx = __ldg(params.num_splits_ptr+batch_idx) + n_split_idx;
-                float* oaccum_ptr = (float*)params.o_accum + split_idx*params.stride_o_accum_split + s_q_idx*params.stride_o_accum_s_q + start_head_idx*params.stride_o_accum_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_accum_h_q, 1)
+                float* oaccum_ptr = (float*)params.o_accum + int64_t(split_idx)*params.stride_o_accum_split + int64_t(s_q_idx)*params.stride_o_accum_s_q + int64_t(start_head_idx)*params.stride_o_accum_h_q;	// (BLOCK_M, HEAD_DIM_V) : (params.stride_o_accum_h_q, 1)
                 Tensor gOAccum = make_tensor(make_gmem_ptr(oaccum_ptr), make_layout(
                     Shape<Int<BLOCK_M>, Int<HEAD_DIM_V>>{},
                     make_stride(params.stride_o_accum_h_q, _1{})
@@ -954,18 +965,17 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
         CUTE_NO_UNROLL
         for (int batch_idx = sched_meta.begin_req_idx; batch_idx <= sched_meta.end_req_idx; ++batch_idx) {
             MainloopArgs args = get_cur_req_info(batch_idx);
-            int* gIndices = params.indices + batch_idx*params.stride_indices_b + s_q_idx*params.stride_indices_s_q; // (topk) : (1)
-            int* gExtraIndices = params.extra_indices + batch_idx*params.stride_extra_indices_b + s_q_idx*params.stride_extra_indices_s_q; // (extra_topk) : (1)
+            int* gIndices = params.indices + int64_t(batch_idx)*params.stride_indices_b + int64_t(s_q_idx)*params.stride_indices_s_q; // (topk) : (1)
+            int* gExtraIndices = params.extra_indices + int64_t(batch_idx)*params.stride_extra_indices_b + int64_t(s_q_idx)*params.stride_extra_indices_s_q; // (extra_topk) : (1)
             int* gExtraRawIndices = nullptr;
             if constexpr (REMNANT) {
                 gExtraRawIndices = params.remnant_raw_indices + batch_idx*params.stride_remnant_raw_indices_b + s_q_idx*params.stride_remnant_raw_indices_s_q;
             }
 
             int nxt_token_indexs[NUM_TOKENS_PER_THREAD];
-            int nxt_raw_token_indices[NUM_TOKENS_PER_THREAD];
             CUTE_UNROLL
             for (int round = 0; round < NUM_TOKENS_PER_THREAD; ++round) {
-                if (IS_V32_LIKE || args.start_block_idx < args.num_orig_kv_blocks)
+                if (!REMNANT && (IS_V32_LIKE || args.start_block_idx < args.num_orig_kv_blocks))
                     nxt_token_indexs[round] = __ldg(gIndices + args.start_block_idx*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + round*NUM_TOKENS_PER_ROUND + my_token_idx_base);
             }
 
@@ -979,18 +989,15 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
                 static constexpr bool IS_FIRST_EXTRA_BLOCK = std::is_same_v<decltype(is_first_extra_block_t), IsFirstExtraBlock>;
                 int buf_idx = (block_idx-args.start_block_idx) % NUM_K_BUFS;
 
-                int* indices_base;
                 int page_block_size;
                 int64_t k_block_stride, k_row_stride;
                 fp8* k_ptr;
                 if constexpr (!IS_EXTRA_BLOCK) {
-                    indices_base = gIndices + (block_idx)*TOPK_BLOCK_SIZE;
                     page_block_size = params.page_block_size;
                     k_block_stride = params.stride_kv_block;
                     k_row_stride = params.stride_kv_row;
                     k_ptr = (fp8*)params.kv;
                 } else {
-                    indices_base = gExtraIndices + (block_idx-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE;
                     page_block_size = REMNANT ? params.remnant_page_size : params.extra_page_block_size;
                     k_block_stride = params.stride_extra_kv_block;
                     k_row_stride = params.stride_extra_kv_row;
@@ -998,6 +1005,15 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
                 }
                 [[maybe_unused]] int topk_length = IS_EXTRA_BLOCK ? args.extra_topk_length : args.topk_length;
                 [[maybe_unused]] int rel_block_idx = IS_EXTRA_BLOCK ? (block_idx - args.num_orig_kv_blocks) : block_idx;
+                const int64_t tile_start = int64_t(rel_block_idx) * TOPK_BLOCK_SIZE;
+                const int *index_row = IS_EXTRA_BLOCK ? gExtraIndices : gIndices;
+                auto remnant_index = [&](int column_in_tile) {
+                    return load_remnant_index<IS_EXTRA_BLOCK>(
+                        index_row, gExtraRawIndices, tile_start + column_in_tile,
+                        IS_EXTRA_BLOCK ? params.extra_topk : params.topk, topk_length,
+                        IS_EXTRA_BLOCK ? params.remnant_num_slots : int64_t(params.num_blocks) * page_block_size,
+                        params.remnant_frequency_rows);
+                };
                 transac_bar_t* peer_bar_k_remote_ready = get_peer_addr(&(plan.bar_k_remote_ready[buf_idx]));
 
                 CUTE_UNROLL
@@ -1006,50 +1022,44 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
                     bf16* sK_nope_base = plan.u.k[buf_idx].data() + (idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx)*8 + ((lane_idx/8)*16)*TOPK_BLOCK_SIZE;
                     bf16* sK_nope_peer_base = get_peer_addr(sK_nope_base);
 
-                    // Get prefetched token index
                     int token_index;
-                    int raw_token_index = -1;
-                    if constexpr (!IS_EXTRA_BLOCK) {
+                    int64_t rope_position = 0;
+                    if constexpr (REMNANT) {
+                        const auto selected = remnant_index(idx_in_cluster * (TOPK_BLOCK_SIZE / 2) + my_token_idx);
+                        token_index = selected.slot;
+                        rope_position = selected.rope_position;
+                    } else if constexpr (!IS_EXTRA_BLOCK) {
                         token_index = nxt_token_indexs[round];
                         if (block_idx+1 != (IS_V32_LIKE ? args.end_block_idx : args.num_orig_kv_blocks))
                             nxt_token_indexs[round] = __ldg(gIndices + (block_idx+1)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
                     } else {
                         if constexpr (IS_FIRST_EXTRA_BLOCK) {
-                            token_index = __ldg(gExtraIndices + (block_idx-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
-                            if constexpr (REMNANT)
-                                raw_token_index = __ldg(gExtraRawIndices + (block_idx-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
+                            token_index = __ldg(gExtraIndices + tile_start + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
                         } else {
                             token_index = nxt_token_indexs[round];
-                            if constexpr (REMNANT)
-                                raw_token_index = nxt_raw_token_indices[round];
                         }
-                        if (block_idx+1 != args.end_block_idx) {
-                            nxt_token_indexs[round] = __ldg(gExtraIndices + (block_idx+1-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
-                            if constexpr (REMNANT)
-                                nxt_raw_token_indices[round] = __ldg(gExtraRawIndices + (block_idx+1-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
-                        }
+                        if (block_idx+1 != args.end_block_idx)
+                            nxt_token_indexs[round] = __ldg(gExtraIndices + tile_start + TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
                     }
 
-                    if constexpr (MODEL_TYPE == ModelType::V4) {
-                        // For DeepSeek-V4, we need to check whether the token_index is within topk_length
-                        if (rel_block_idx*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx >= topk_length) {
-                            token_index = -1;   // To prevent IMA when we have invalid (e.g. INT_MAX) topk indexes outside topk_length
-                            if constexpr (REMNANT)
-                                raw_token_index = -1;
-                        }
+                    if constexpr (!REMNANT && MODEL_TYPE == ModelType::V4) {
+                        if (tile_start + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx >= topk_length)
+                            token_index = -1;
                     }
 
                     if constexpr (FP4_MODE != FP4DecodeMode::Stock &&
                                   IS_EXTRA_BLOCK) {
                       if (token_index < 0 ||
                           token_index >=
-                              params.extra_num_blocks * page_block_size)
+                              int64_t(params.extra_num_blocks) * page_block_size)
                         token_index = -1;
                     }
-                    int block_index = token_index == -1 ? 0 : (int)((uint32_t)token_index/(uint32_t)page_block_size);   // Use uint32_t division and mod to improve performance
-                    int rel_idx_in_block = (uint32_t)token_index % (uint32_t)page_block_size;   // NOTE When token_index is -1 (UINT_MAX), UINT_MAX%page_block_size < page_block_size, so there will be no illegal-memory-access error
+                    // IDs are int32. Promote the quotient/remainder before any byte-stride
+                    // multiplication, including the per-page scale tail of large caches.
+                    const int64_t block_index = token_index < 0 ? 0 : uint32_t(token_index) / uint32_t(page_block_size);
+                    const int64_t rel_idx_in_block = token_index < 0 ? 0 : uint32_t(token_index) % uint32_t(page_block_size);
 
-                    const bool remnant_valid = token_index != -1 && raw_token_index >= 0;
+                    const bool remnant_valid = token_index >= 0;
                     const int remnant_row_slot = my_token_idx % REMNANT_ROWS;
 
                     fp8* gK_base = nullptr;
@@ -1073,27 +1083,18 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
                       for (int i = 0; i < NUM_SCALES; ++i) {
                         scales[i] = (bf16)scales_float[i];
                       }
-                    } else {
+                    } else if (token_index >= 0) {
                       static_assert(NUM_SCALES == 8);
-                      gK_base =
-                          k_ptr + block_index * k_block_stride +
-                          rel_idx_in_block *
-                              (HEAD_DIM_NOPE + HEAD_DIM_ROPE * sizeof(bf16));
-                      fp8_e8m0 *gK_scales_base =
-                          (fp8_e8m0 *)(k_ptr + block_index * k_block_stride +
-                                       page_block_size *
-                                           (HEAD_DIM_NOPE +
-                                            HEAD_DIM_ROPE * sizeof(bf16)) +
-                                       rel_idx_in_block * NUM_SCALES *
-                                           sizeof(fp8_e8m0));
-                      fp8_e8m0 scales_e8m0[NUM_SCALES];
-                      *(int64_t *)scales_e8m0 =
-                          __ldg((int64_t *)gK_scales_base);
+                      constexpr int DATA_BYTES = HEAD_DIM_NOPE + HEAD_DIM_ROPE * sizeof(bf16);
+                      fp8 *page = k_ptr + block_index * k_block_stride;
+                      gK_base = page + rel_idx_in_block * DATA_BYTES;
+                      auto *scale_row = page + int64_t(page_block_size) * DATA_BYTES + rel_idx_in_block * NUM_SCALES;
+                      const uint2 scale_words = load_cache_bytes8(scale_row);
                       CUTE_UNROLL
                       for (int i = 0; i < NUM_SCALES; i += 2) {
-                        *(__nv_bfloat162_raw *)(scales + i) =
-                            __nv_cvt_e8m0x2_to_bf162raw(
-                                *(__nv_fp8x2_storage_t *)(scales_e8m0 + i));
+                        const uint32_t word = i < 4 ? scale_words.x : scale_words.y;
+                        auto pair = static_cast<__nv_fp8x2_storage_t>(word >> ((i & 3) * 8));
+                        *reinterpret_cast<__nv_bfloat162_raw *>(scales + i) = __nv_cvt_e8m0x2_to_bf162raw(pair);
                       }
                     }
 
@@ -1135,7 +1136,7 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
                       const uint8_t *data =
                           page + rel_idx_in_block * DATA_BYTES;
                       const uint8_t *scale_ptr = page +
-                                                 page_block_size * DATA_BYTES +
+                                                 int64_t(page_block_size) * DATA_BYTES +
                                                  rel_idx_in_block * 32;
                       if constexpr (FP4_MODE == FP4DecodeMode::Packed)
                         prepare_fp4_row(plan, buf_idx, remnant_row_slot, data,
@@ -1279,8 +1280,7 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
                           (float)cur.a67.x, (float)cur.a67.y,
                       };
                       if (valid) {
-                        const int first_pair =
-                            raw_token_index * 4 * 32 + rope_base_dim / 2;
+                        const int64_t first_pair = rope_position * 32 + rope_base_dim / 2;
                         const float *frequency =
                             params.remnant_freqs + first_pair * 2;
                         float4 first, second;
@@ -1327,8 +1327,7 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
                     } else if constexpr (REMNANT &&
                                          MODEL_TYPE == ModelType::V4 &&
                                          IS_EXTRA_BLOCK) {
-                      const bool valid =
-                          token_index != -1 && raw_token_index >= 0;
+                      const bool valid = remnant_valid;
                       const int value_base_dim = (lane_idx / 8) * 16;
                       const int packed_page = valid ? block_index : 0;
                       const int packed_row = valid ? rel_idx_in_block : 0;
@@ -1386,9 +1385,7 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
                             (float)cur.a67.x, (float)cur.a67.y,
                         };
                         if (valid) {
-                          const int first_pair = raw_token_index * 4 * 32 +
-                                                 dim_idx * 16 +
-                                                 rope_base_dim / 2;
+                          const int64_t first_pair = rope_position * 32 + dim_idx * 16 + rope_base_dim / 2;
                           const float *frequency =
                               params.remnant_freqs + first_pair * 2;
                           float4 first, second;
@@ -1444,11 +1441,8 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
 #pragma unroll
                       for (int word = 0; word < HEAD_DIM_NOPE / 64; ++word) {
                         fp8x8 raw;
-                        *reinterpret_cast<uint64_t *>(&raw) =
-                            __ldg(reinterpret_cast<const uint64_t *>(
-                                gK_base + word * 64 + coordinate));
-                        if (token_index == -1)
-                          *reinterpret_cast<uint64_t *>(&raw) = 0;
+                        *reinterpret_cast<uint2 *>(&raw) = token_index < 0 ? uint2{} :
+                            load_cache_bytes8(gK_base + word * 64 + coordinate);
                         bf16 scale =
                             token_index == -1 ? bf16(0.0f) : scales[word];
                         bf16x8 value = cvt_fp8x8_bf16x8(
@@ -1461,29 +1455,33 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
                         *reinterpret_cast<uint4 *>(destination) =
                             *reinterpret_cast<uint4 *>(&value);
                       }
-                      bf16 *source =
-                          reinterpret_cast<bf16 *>(gK_base + HEAD_DIM_NOPE) +
-                          coordinate;
-                      bf16x8 tail =
-                          load_128b_from_gmem<bf16x8, L1CacheHint::EVICT_LAST,
-                                              L2PrefetchHint::B128>(source);
-                      if (token_index == -1)
-                        *reinterpret_cast<uint4 *>(&tail) = uint4{0, 0, 0, 0};
+                      bf16x8 tail;
+                      if (token_index >= 0) {
+                        auto *source = gK_base + HEAD_DIM_NOPE + coordinate * sizeof(bf16);
+                        tail = load_cache_bytes16<bf16x8>(source);
+                      } else {
+                        *reinterpret_cast<uint4 *>(&tail) = {};
+                      }
                       bf16 *destination =
                           plan.u.k[buf_idx].data() + my_token_idx * 8 +
                           (HEAD_DIM_NOPE + coordinate) * TOPK_BLOCK_SIZE;
                       *reinterpret_cast<uint4 *>(destination) =
                           *reinterpret_cast<uint4 *>(&tail);
                     } else {
-                      fp8 *gK_nope = gK_base + (lane_idx / 8) * 16;
-                      if (token_index == -1) {
+                      if (token_index < 0) {
                         CUTE_UNROLL
                         for (int i = 0; i < NUM_SCALES; ++i)
                             scales[i] = (bf16)0.0f;
                     }
                     CUTE_UNROLL
                     for (int dim_idx = 0; dim_idx < HEAD_DIM_NOPE/64; dim_idx += 1) {
-                        fp8x16 cur_fp8x16 = load_128b_from_gmem<fp8x16, L1CacheHint::EVICT_LAST, L2PrefetchHint::B256>(gK_nope + dim_idx*64);   // We use EVICT_LAST here since gK_base may not be aligned to 32B (for V3.2) and the performance is the best among all cache hints (for DeepSeek-V4)
+                        fp8x16 cur_fp8x16;
+                        if (token_index >= 0) {
+                            auto *source = gK_base + (lane_idx / 8) * 16 + dim_idx * 64;
+                            cur_fp8x16 = load_cache_bytes16<fp8x16, L2PrefetchHint::B256>(source);
+                        } else {
+                            *reinterpret_cast<uint4 *>(&cur_fp8x16) = {};
+                        }
                         bf16 scale = scales[IS_V32_LIKE ? dim_idx/2 : dim_idx];
                         auto dequant_and_save_bf16x8 = [&](const fp8x8 &data, int offset) {
                             int smem_offset = (dim_idx*64 + offset) * TOPK_BLOCK_SIZE;
@@ -1493,28 +1491,21 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
                                 st_async_128b(sK_nope_peer_base + smem_offset, cur_bf16x8, peer_bar_k_remote_ready);
                             }
                         };
-                        if (token_index == -1)
-                            *(uint128_t*)(&cur_fp8x16) = uint128_t();
                         dequant_and_save_bf16x8(cur_fp8x16.lo, 0);
                         dequant_and_save_bf16x8(cur_fp8x16.hi, 8);
                     }
 
                     if constexpr (HEAD_DIM_ROPE == 0) continue;   // V3.2-no-RoPE: the whole head dim was handled above
 
-                    bf16* gK_rope;
-                    if constexpr (MODEL_TYPE == ModelType::V32) {
-                        gK_rope = (bf16*)(gK_base+HEAD_DIM_NOPE+NUM_SCALES*sizeof(float)) + (lane_idx/8)*8;
-                    } else {
-                        gK_rope = (bf16*)(gK_base+HEAD_DIM_NOPE) + (lane_idx/8)*8;
-                    }
                     CUTE_UNROLL
                     for (int dim_idx = 0; dim_idx < HEAD_DIM_ROPE/32; dim_idx += 1) {
-                        bf16x8 cur_bf16x8 = load_128b_from_gmem<bf16x8, L1CacheHint::EVICT_LAST, L2PrefetchHint::B128>(gK_rope + dim_idx*32);
-                        if constexpr (MODEL_TYPE == ModelType::V32) {
-                            // NOTE We do not need to mask the RoPE part for V3.2 since it isn't involved in the SV gemm
+                        bf16x8 cur_bf16x8;
+                        if (token_index >= 0) {
+                            constexpr int rope_offset = HEAD_DIM_NOPE + (MODEL_TYPE == ModelType::V32 ? NUM_SCALES * sizeof(float) : 0);
+                            auto *source = gK_base + rope_offset + ((lane_idx / 8) * 8 + dim_idx * 32) * sizeof(bf16);
+                            cur_bf16x8 = load_cache_bytes16<bf16x8>(source);
                         } else {
-                            if (token_index == -1)
-                                *(uint128_t*)(&cur_bf16x8) = uint128_t();
+                            *reinterpret_cast<uint4 *>(&cur_bf16x8) = {};
                         }
                         int smem_offset = (HEAD_DIM_NOPE + dim_idx*32) * TOPK_BLOCK_SIZE;
                         *(__int128_t*)(sK_rope_base + smem_offset) = *(__int128_t*)&cur_bf16x8;
@@ -1529,26 +1520,22 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::devfunc(
 
                 if (idx_in_producer < TOPK_BLOCK_SIZE / 2) {
                     // We put this after fence_view_async_shared() since this won't be read by async proxy
-                    auto is_index_valid = [&](int index, int offset_within_thread) -> bool {
-                        if constexpr (IS_V32_LIKE) {
-                            return index != -1;
-                        } else {
-                          return index != -1 &&
-                                 (FP4_MODE == FP4DecodeMode::Stock ||
-                                  !IS_EXTRA_BLOCK ||
-                                  (index >= 0 &&
-                                   index < params.extra_num_blocks *
-                                               page_block_size)) &&
-                                 rel_block_idx * TOPK_BLOCK_SIZE +
-                                         lane_idx * 2 + offset_within_thread <
-                                     topk_length;
-                        }
-                    };
-                    int2 indices = __ldg((int2*)(indices_base + lane_idx*2));
-                    *(char2*)(&plan.is_kv_valid[buf_idx][lane_idx*2]) = {
-                        is_index_valid(indices.x, 0),
-                        is_index_valid(indices.y, 1)
-                    };
+                    char2 valid;
+                    const int column = lane_idx * 2;
+                    if constexpr (REMNANT) {
+                        valid = {remnant_index(column).slot >= 0, remnant_index(column + 1).slot >= 0};
+                    } else {
+                        auto is_index_valid = [&](int index, int column_in_tile) -> bool {
+                            if constexpr (IS_V32_LIKE) return index != -1;
+                            return index != -1 &&
+                                   (FP4_MODE == FP4DecodeMode::Stock || !IS_EXTRA_BLOCK ||
+                                    (index >= 0 && index < int64_t(params.extra_num_blocks) * page_block_size)) &&
+                                   tile_start + column_in_tile < topk_length;
+                        };
+                        int2 indices = __ldg(reinterpret_cast<const int2 *>(index_row + tile_start + column));
+                        valid = {is_index_valid(indices.x, column), is_index_valid(indices.y, column + 1)};
+                    }
+                    *reinterpret_cast<char2 *>(&plan.is_kv_valid[buf_idx][column]) = valid;
                 }
 
                 // Signal the barrier
@@ -1597,7 +1584,9 @@ template <ModelType MODEL_TYPE, int NUM_HEADS, bool REMNANT,
 void KernelTemplate<MODEL_TYPE, NUM_HEADS, REMNANT, FP4_MODE>::run(
     const SparseAttnDecodeParams &params) {
   KU_ASSERT(params.h_kv == 1);
-  KU_ASSERT(params.topk % TOPK_BLOCK_SIZE == 0);
+  if constexpr (!REMNANT) {
+    KU_ASSERT(params.topk % TOPK_BLOCK_SIZE == 0);
+  }
   KU_ASSERT(params.d_qk == HEAD_DIM_K);
   KU_ASSERT(params.d_v == HEAD_DIM_V);
   KU_ASSERT(params.h_q % BLOCK_M == 0);

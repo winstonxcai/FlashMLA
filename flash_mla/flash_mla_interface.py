@@ -578,7 +578,7 @@ def remnant_store_c4(
     Values [pages,P,N], MSB-first bitmaps and UE8M0 scales [pages,P,8] use
     ascending coordinates. Valid compressor rows must have unique destinations.
     """
-    torch.ops.flashmla_remnant.store_c4(
+    torch.ops.flash_mla.remnant_store_c4(
         latent, norm_weight, norm_eps, plan, locations, decode, values, bitmap, scales
     )
 
@@ -596,7 +596,7 @@ def remnant_store_fp4(
     Optional RoPE frequencies contain 32 contiguous float32 pairs per input row.
     Live positive locations must be unique within this launch.
     """
-    torch.ops.flashmla_remnant.store_fp4(x, locations, cache, page_size, keep_count, freqs)
+    torch.ops.flash_mla.remnant_store_fp4(x, locations, cache, page_size, keep_count, freqs)
 
 
 def remnant_attention(
@@ -621,7 +621,7 @@ def remnant_attention(
     cache slots, with optional [B] or [B,S] lengths. C4 also receives logical
     IDs and all RoPE frequencies. Returns BF16 output and sink-free FP32 LSE.
     """
-    return torch.ops.flashmla_remnant.attention(
+    return torch.ops.flash_mla.remnant_attention(
         q, swa, swa_ids, swa_lengths, extra_ids, extra_lengths, extra, bitmap, scales,
         raw_ids, freqs, sink, scale, keep_count,
     )

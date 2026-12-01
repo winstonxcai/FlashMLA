@@ -1,4 +1,6 @@
 // Author: Winston Cai. Packed dispatch on the v0.5.22 V4 API.
+#include <limits>
+
 #include "common.h"
 
 #include "kernels/params.h"
@@ -336,7 +338,6 @@ sparse_attn_decode_interface_impl(
     bool have_attn_sink = attn_sink.has_value();
 
     int extra_num_blocks = 0, extra_page_block_size = 0, extra_topk = 0;
-    int remnant_num_pages = 0, remnant_page_size = 0;
     if constexpr (REMNANT) {
         TORCH_CHECK(d_qk == 512, "Remnant C4 decode requires MODEL1 head_size_k == 512");
         TORCH_CHECK(!have_extra_kcache, "Remnant C4 decode does not accept a dense extra_kv tensor");
@@ -361,8 +362,10 @@ sparse_attn_decode_interface_impl(
         KU_CHECK_NDIM(remnant_scales, 3);
         KU_CHECK_NDIM(remnant_raw_indices, 3);
         KU_CHECK_NDIM(remnant_freqs, 3);
-        remnant_num_pages = remnant_values->size(0);
-        remnant_page_size = remnant_values->size(1);
+        const int64_t remnant_num_pages = remnant_values->size(0);
+        const int64_t remnant_page_size = remnant_values->size(1);
+        TORCH_CHECK(remnant_page_size > 0 && remnant_page_size <= std::numeric_limits<int>::max(),
+                    "Remnant page size must be a positive int32");
         TORCH_CHECK(remnant_values->size(2) == 256, "Remnant values must have 256 codes per row");
         TORCH_CHECK(remnant_bitmaps->size(0) == remnant_num_pages && remnant_bitmaps->size(1) == remnant_page_size && remnant_bitmaps->size(2) == 8, "Remnant bitmap shape must be [pages, page_size, 8]");
         TORCH_CHECK(remnant_scales->size(0) == remnant_num_pages && remnant_scales->size(1) == remnant_page_size && remnant_scales->size(2) == 8, "Remnant scale shape must be [pages, page_size, 8]");
@@ -650,20 +653,22 @@ sparse_attn_decode_interface_impl(
     if constexpr (REMNANT) {
         TORCH_CHECK(model_type == ModelType::V4, "Remnant requires stock V4 SWA bytes");
         params.remnant_values = remnant_values->data_ptr<uint8_t>();
-        params.remnant_bitmaps = remnant_bitmaps->data_ptr<uint64_t>();
+        params.remnant_bitmaps = static_cast<const uint8_t *>(remnant_bitmaps->data_ptr());
         params.remnant_scales = remnant_scales->data_ptr<uint8_t>();
         params.remnant_raw_indices = remnant_raw_indices->data_ptr<int>();
         params.remnant_freqs = remnant_freqs->data_ptr<float>();
-        params.remnant_num_pages = remnant_num_pages;
-        params.remnant_page_size = remnant_page_size;
-        params.stride_remnant_values_page = int64_stride_to_int(remnant_values->stride(0));
-        params.stride_remnant_values_row = int64_stride_to_int(remnant_values->stride(1));
-        params.stride_remnant_bitmaps_page = int64_stride_to_int(remnant_bitmaps->stride(0));
-        params.stride_remnant_bitmaps_row = int64_stride_to_int(remnant_bitmaps->stride(1));
-        params.stride_remnant_scales_page = int64_stride_to_int(remnant_scales->stride(0));
-        params.stride_remnant_scales_row = int64_stride_to_int(remnant_scales->stride(1));
-        params.stride_remnant_raw_indices_b = int64_stride_to_int(remnant_raw_indices->stride(0));
-        params.stride_remnant_raw_indices_s_q = int64_stride_to_int(remnant_raw_indices->stride(1));
+        params.remnant_num_slots = remnant_values->numel() / 256;
+        params.remnant_page_size = static_cast<int>(remnant_values->size(1));
+        // Each complete RoPE position occupies 32 contiguous float pairs.
+        params.remnant_frequency_rows = remnant_freqs->numel() / 64;
+        params.stride_remnant_values_page = remnant_values->stride(0);
+        params.stride_remnant_values_row = remnant_values->stride(1);
+        params.stride_remnant_bitmaps_page_bytes = remnant_bitmaps->stride(0) * int64_t(sizeof(uint64_t));
+        params.stride_remnant_bitmaps_row_bytes = remnant_bitmaps->stride(1) * int64_t(sizeof(uint64_t));
+        params.stride_remnant_scales_page = remnant_scales->stride(0);
+        params.stride_remnant_scales_row = remnant_scales->stride(1);
+        params.stride_remnant_raw_indices_b = remnant_raw_indices->stride(0);
+        params.stride_remnant_raw_indices_s_q = remnant_raw_indices->stride(1);
     }
 
     at::Tensor o_accum, lse_accum;
