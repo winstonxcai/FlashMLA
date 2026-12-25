@@ -123,14 +123,16 @@ def test_shared_attention_bf16_probabilities(sm90_attention, width):
     torch.testing.assert_close(lse, torch.full_like(lse, expected_lse), rtol=2e-5, atol=2e-5)
 
 
-def test_shared_attention_fp4_padding(sm90_attention):
+@pytest.mark.parametrize("fp8", [False, True], ids=["fp4", "fp8"])
+def test_shared_attention_v41_padding(sm90_attention, fp8):
     torch, flash_mla = sm90_attention
     device = "cuda"
     keep, page_size = 64, 4
-    width = keep // 2 + 96
+    width = keep + 72 if fp8 else keep // 2 + 96
+    store = flash_mla.remnant_store_fp8 if fp8 else flash_mla.remnant_store_fp4
     page = torch.full((1, page_size * width), 0xff, device=device, dtype=torch.uint8)
     x = torch.ones((1, 512), device=device, dtype=torch.bfloat16)
-    flash_mla.remnant_store_fp4(x, torch.tensor([1], device=device, dtype=torch.int32), page, page_size, keep)
+    store(x, torch.tensor([1], device=device, dtype=torch.int32), page, page_size, keep)
     q = torch.zeros((1, 1, 8, 512), device=device, dtype=torch.bfloat16)
     swa = torch.zeros((1, page_size, 1, 584), device=device, dtype=torch.uint8)
     no_swa = torch.empty((1, 1, 0), device=device, dtype=torch.int32)

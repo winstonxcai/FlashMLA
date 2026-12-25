@@ -31,9 +31,9 @@ C10_HOST_DEVICE inline int64_t split_begin(int64_t tiles, int split, int splits)
   return (tiles / splits) * split + (split < remainder ? split : remainder);
 }
 
-// FP4 slot zero is reserved by the writer. C4 and SWA accept zero.
-C10_HOST_DEVICE inline bool valid_slot(int64_t slot, int64_t pages, int64_t page_size, bool fp4_history) {
-  return slot >= (fp4_history ? 1 : 0) && slot / page_size < pages;
+// V4.1 history slot zero is reserved by the writers. C4 and SWA accept zero.
+C10_HOST_DEVICE inline bool valid_slot(int64_t slot, int64_t pages, int64_t page_size, bool v41_history) {
+  return slot >= (v41_history ? 1 : 0) && slot / page_size < pages;
 }
 
 // An empty tile/split has a maximum of -inf and an exact zero weight, even when all splits are empty.

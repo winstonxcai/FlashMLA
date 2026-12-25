@@ -17,6 +17,7 @@ from flash_mla.flash_mla_interface import (
     get_mla_metadata,
     remnant_store_c4,
     remnant_store_fp4,
+    remnant_store_fp8,
     remnant_attention,
 )
 
@@ -26,6 +27,7 @@ __all__ = [
     "get_mla_metadata",
     "remnant_store_c4",
     "remnant_store_fp4",
+    "remnant_store_fp8",
     "remnant_attention",
     "flash_mla_with_kvcache",
     "flash_mla_with_remnant_kvcache",

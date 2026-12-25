@@ -599,6 +599,23 @@ def remnant_store_fp4(
     torch.ops.flash_mla.remnant_store_fp4(x, locations, cache, page_size, keep_count, freqs)
 
 
+def remnant_store_fp8(
+    x: torch.Tensor,
+    locations: torch.Tensor,
+    cache: torch.Tensor,
+    page_size: int,
+    keep_count: int,
+) -> None:
+    """Prune finished BF16 V4.1 rows [n,512] and store the survivors as FP8.
+
+    Each page holds P rows of keep_count E4M3 values plus a 64-byte MSB-first
+    bitmap, then P rows of eight UE8M0 scales, one per 64 coordinates. Scales
+    match the native V4 store. Rows must already be rotated. Live positive
+    locations must be unique within this launch.
+    """
+    torch.ops.flash_mla.remnant_store_fp8(x, locations, cache, page_size, keep_count)
+
+
 def remnant_attention(
     q: torch.Tensor,
     swa: torch.Tensor,
@@ -619,7 +636,8 @@ def remnant_attention(
 
     Queries are BF16 [B,S,H,512]. Each int32 index row [B,S,K] lists physical
     cache slots, with optional [B] or [B,S] lengths. C4 also receives logical
-    IDs and all RoPE frequencies. Returns BF16 output and sink-free FP32 LSE.
+    IDs and all RoPE frequencies. V4.1 pages hold FP4 or FP8 rows, told apart
+    by the row width of ``extra``. Returns BF16 output and sink-free FP32 LSE.
     """
     return torch.ops.flash_mla.remnant_attention(
         q, swa, swa_ids, swa_lengths, extra_ids, extra_lengths, extra, bitmap, scales,

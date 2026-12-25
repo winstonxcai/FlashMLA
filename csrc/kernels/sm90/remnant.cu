@@ -86,6 +86,13 @@ __device__ int compact_rank(bool keep, uint32_t* halves, uint64_t* bitmap) {
   return rank;
 }
 
+// ceil(log2(max(amax, 1e-4) / 448)), including exact powers of two without fast-math error.
+__device__ int fp8_exponent(float amax) {
+  int exp;
+  const float mantissa = frexpf(__fdiv_rn(fmaxf(amax, 1.e-4f), 448.f), &exp);
+  return exp - (mantissa == .5f);
+}
+
 template <typename Id>
 __global__ void store_c4_kernel(
     const float* latent,
@@ -149,11 +156,7 @@ __global__ void store_c4_kernel(
     if ((d & 63) < step) scratch[d] = fmaxf(scratch[d], scratch[d + step]);
     __syncthreads();
   }
-  const float scale = __fdiv_rn(fmaxf(scratch[d & ~63], 1.e-4f), 448.f);
-  // ceil(log2(scale)), including exact powers of two without fast-math error.
-  int exp;
-  const float mantissa = frexpf(scale, &exp);
-  exp -= mantissa == .5f;
+  const int exp = fp8_exponent(scratch[d & ~63]);
   if (!(d & 63)) scales[slot * words + d / 64] = static_cast<uint8_t>(exp + 127);
   if (keep) values[slot * n + rank] = __nv_fp8_e4m3(ldexpf(norm, -exp)).__x;
 }
@@ -210,6 +213,43 @@ __global__ void store_fp4_kernel(
   if (!(d & 15)) page[int64_t(page_size) * data_bytes + (slot % page_size) * 32 + d / 16] = scale;
 }
 
+// Rows arrive finished: the native producer has already rotated and FP4-rounded them. This keeps the
+// n largest magnitudes, lower coordinate first on ties, with the scales of the native V4 FP8 store.
+template <typename Id>
+__global__ void store_fp8_kernel(
+    const bf16* x,
+    int64_t xs,
+    const Id* loc,
+    uint8_t* pages,
+    int page_size,
+    int64_t page_stride,
+    int64_t slots,
+    int n) {
+  const int64_t r = blockIdx.x, slot = loc[r];
+  if (slot <= 0 || slot >= slots) return;  // physical slot zero is padding
+  const int d = threadIdx.x, warp = d / 32;
+  const float v = __bfloat162float(x[r * xs + d]);
+  const uint64_t key = (uint64_t(__float_as_uint(fabsf(v))) << 9) | (511 - d);
+  __shared__ uint64_t sort[dim];
+  __shared__ uint32_t halves[16];
+  __shared__ float maxima[16];
+  const bool keep = selected(key, n, sort);
+  const int data_bytes = n + 64;
+  uint8_t* page = pages + (slot / page_size) * page_stride;
+  uint8_t* data = page + (slot % page_size) * data_bytes;
+  const int rank = compact_rank(keep, halves, reinterpret_cast<uint64_t*>(data + n));
+  float amax = fabsf(v);
+  for (int step = 16; step > 0; step /= 2)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, step));
+  if (!(d & 31)) maxima[warp] = amax;
+  __syncthreads();
+  // One scale covers 64 coordinates, which is two warps.
+  const int exp = fp8_exponent(fmaxf(maxima[warp & ~1], maxima[warp | 1]));
+  if (keep) data[rank] = __nv_fp8_e4m3(ldexpf(v, -exp)).__x;
+  if (!(d & 63))
+    page[int64_t(page_size) * data_bytes + (slot % page_size) * words + d / 64] = static_cast<uint8_t>(exp + 127);
+}
+
 struct Region {
   const uint8_t* data;
   int64_t pages, page_size, page_stride;
@@ -264,10 +304,14 @@ namespace attention_math = flashmla::remnant;
 constexpr int attention_warps = 16;
 constexpr int rows_per_warp = attention_math::attention_tile / attention_warps;
 
-template <bool C4>
+// C4 keeps separate planes and rotates on read. V4.1 rows are finished and share one paged buffer.
+enum class RowFormat { C4, V41_FP4, V41_FP8 };
+
+template <RowFormat F>
 __device__ __forceinline__ float load_attention_row(
     const Attention& p, int64_t b, int64_t s, bool local, int64_t i, int64_t length,
     const float (&query)[16], float (&kv)[16]) {
+  constexpr bool C4 = F == RowFormat::C4, fp4 = F == RowFormat::V41_FP4;
   if (i >= length) return -CUDART_INF_F;
   const int lane = threadIdx.x & 31;
   const int64_t slot = local ? p.local.row(b, s)[i] : p.selected.row(b, s)[i];
@@ -291,10 +335,10 @@ __device__ __forceinline__ float load_attention_row(
       scales = p.scales + slot * 8;
       bitmap = p.bitmap + slot * 8;
     } else {
-      const int data_bytes = p.keep / 2 + 64;
+      const int value_bytes = fp4 ? p.keep / 2 : p.keep, data_bytes = value_bytes + 64;
       data = page + row * data_bytes;
-      scales = page + region.page_size * data_bytes + row * 32;
-      bitmap = reinterpret_cast<const uint64_t*>(data + p.keep / 2);
+      scales = page + region.page_size * data_bytes + row * (fp4 ? 32 : 8);
+      bitmap = reinterpret_cast<const uint64_t*>(data + value_bytes);
     }
     if (lane < 8) word = bitmap[lane];
     const int count = __popcll(word);
@@ -321,11 +365,11 @@ __device__ __forceinline__ float load_attention_row(
       const int rank = base + (bit == 63 ? 0 : __popcll(bits >> (bit + 1)));
       v = 0.f;
       if (keep && rank < p.keep) {
-        if constexpr (C4) {
-          v = rounded_bf16(ldexpf(from_fp8(data[rank]), int(scales[d / 64]) - 127));
-        } else {
+        if constexpr (fp4) {
           const unsigned code = (data[rank / 2] >> (4 * (rank & 1))) & 15;
           v = rounded_bf16(from_fp4(code) * from_fp8(scales[d / 16]));
+        } else {
+          v = rounded_bf16(ldexpf(from_fp8(data[rank]), int(scales[d / 64]) - 127));
         }
       }
       if constexpr (C4) {
@@ -357,7 +401,7 @@ __device__ float finish_attention(const Attention& p, int64_t qh, float maximum,
   return 1.f / (sum + sink_weight);
 }
 
-template <bool C4>
+template <RowFormat F>
 __global__ __launch_bounds__(attention_warps * 32) void attention_kernel(Attention p) {
   const int64_t qh = blockIdx.x;
   const int split = blockIdx.y;
@@ -387,7 +431,7 @@ __global__ __launch_bounds__(attention_warps * 32) void attention_kernel(Attenti
 #pragma unroll
     for (int k = 0; k < rows_per_warp; ++k) {
       const int row = k * attention_warps + warp;
-      const float score = load_attention_row<C4>(
+      const float score = load_attention_row<F>(
           p, b, s, local, first + row, local ? local_len : selected_len, query, kv[k]);
       if (lane == 0) scores[row] = score;
     }
@@ -579,6 +623,23 @@ void store_c4(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void check_row_store(
+    const Tensor& x, const Tensor& loc, const Tensor& cache, int64_t page_size, int64_t row_bytes) {
+  check_locations(x, loc);
+  check_device(x, cache, "V4.1 pages");
+  TORCH_CHECK(
+      x.dim() == 2 && x.size(1) == dim && x.scalar_type() == at::kBFloat16 && x.stride(1) == 1 &&
+          x.size(0) == loc.numel(),
+      "V4.1 input must be BF16 [locations,512] with contiguous coordinates");
+  TORCH_CHECK(
+      page_size > 0 && page_size <= std::numeric_limits<int>::max() && cache.dim() == 2 &&
+          cache.scalar_type() == at::kByte && cache.stride(1) == 1 && cache.size(1) >= page_size * row_bytes &&
+          cache.stride(0) >= cache.size(1) && cache.stride(0) % 8 == 0 &&
+          reinterpret_cast<uintptr_t>(cache.data_ptr()) % 8 == 0,
+      "V4.1 storage must contain aligned padded uint8 pages");
+  check_grid(x.size(0));
+}
+
 void store_fp4(
     const Tensor& x,
     const Tensor& loc,
@@ -589,26 +650,13 @@ void store_fp4(
   check_sm90(x);
   const c10::cuda::CUDAGuard guard(x.device());
   check_count(n);
-  check_locations(x, loc);
-  check_device(x, cache, "FP4 pages");
-  TORCH_CHECK(
-      x.dim() == 2 && x.size(1) == dim && x.scalar_type() == at::kBFloat16 && x.stride(1) == 1 &&
-          x.size(0) == loc.numel(),
-      "FP4 input must be BF16 [locations,512] with contiguous coordinates");
-  const int64_t row_bytes = n / 2 + 96;
-  TORCH_CHECK(
-      page_size > 0 && page_size <= std::numeric_limits<int>::max() && cache.dim() == 2 &&
-          cache.scalar_type() == at::kByte && cache.stride(1) == 1 && cache.size(1) >= page_size * row_bytes &&
-          cache.stride(0) >= cache.size(1) && cache.stride(0) % 8 == 0 &&
-          reinterpret_cast<uintptr_t>(cache.data_ptr()) % 8 == 0,
-      "FP4 storage must contain aligned padded uint8 pages");
+  check_row_store(x, loc, cache, page_size, n / 2 + 96);
   if (freqs) {
     check_device(x, *freqs, "FP4 RoPE frequencies");
     TORCH_CHECK(
         freqs->scalar_type() == at::kFloat && freqs->is_contiguous() && freqs->numel() == x.size(0) * 64,
         "FP4 RoPE requires 32 float32 pairs per row");
   }
-  check_grid(x.size(0));
   if (!x.size(0)) return;
   const auto stream = at::cuda::getCurrentCUDAStream();
   AT_DISPATCH_INDEX_TYPES(loc.scalar_type(), "flashmla_remnant_store_fp4", [&] {
@@ -622,6 +670,27 @@ void store_fp4(
         cache.size(0) * page_size,
         int(n),
         freqs ? freqs->data_ptr<float>() : nullptr);
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void store_fp8(const Tensor& x, const Tensor& loc, const Tensor& cache, int64_t page_size, int64_t n) {
+  check_sm90(x);
+  const c10::cuda::CUDAGuard guard(x.device());
+  check_count(n);
+  check_row_store(x, loc, cache, page_size, n + 72);
+  if (!x.size(0)) return;
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  AT_DISPATCH_INDEX_TYPES(loc.scalar_type(), "flashmla_remnant_store_fp8", [&] {
+    store_fp8_kernel<<<x.size(0), dim, 0, stream>>>(
+        reinterpret_cast<const bf16*>(x.data_ptr()),
+        x.stride(0),
+        loc.data_ptr<index_t>(),
+        cache.data_ptr<uint8_t>(),
+        int(page_size),
+        cache.stride(0),
+        cache.size(0) * page_size,
+        int(n));
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -690,6 +759,8 @@ std::tuple<Tensor, Tensor> attention(
   p.scale_log2e = float(scale) * attention_math::log2e;
   p.keep = int(n);
   const bool c4 = bitmap.has_value();
+  // The two V4.1 row widths never coincide for the same keep count.
+  const bool fp8_rows = !c4 && extra.dim() == 4 && extra.size(3) == n + 72;
   TORCH_CHECK(
       c4 == scales.has_value() && c4 == raw.has_value() && c4 == freqs.has_value(),
       "C4 attention requires bitmap, scales, raw indices and RoPE frequencies together");
@@ -707,10 +778,10 @@ std::tuple<Tensor, Tensor> attention(
     p.freqs = freqs->data_ptr<float>();
     p.frequency_rows = freqs->numel() / 64;
   } else {
-    p.extra = byte_region(q, extra, n / 2 + 96);
+    p.extra = byte_region(q, extra, fp8_rows ? n + 72 : n / 2 + 96);
     TORCH_CHECK(
         p.extra.page_stride % 8 == 0 && reinterpret_cast<uintptr_t>(p.extra.data) % 8 == 0,
-        "FP4 pages must be uint64-aligned");
+        "V4.1 pages must be uint64-aligned");
   }
   if (sink) {
     check_device(q, *sink, "attention sink");
@@ -736,9 +807,11 @@ std::tuple<Tensor, Tensor> attention(
     }
     const dim3 grid(static_cast<unsigned>(blocks), p.splits);
     if (c4)
-      attention_kernel<true><<<grid, attention_warps * 32, 0, stream>>>(p);
+      attention_kernel<RowFormat::C4><<<grid, attention_warps * 32, 0, stream>>>(p);
+    else if (fp8_rows)
+      attention_kernel<RowFormat::V41_FP8><<<grid, attention_warps * 32, 0, stream>>>(p);
     else
-      attention_kernel<false><<<grid, attention_warps * 32, 0, stream>>>(p);
+      attention_kernel<RowFormat::V41_FP4><<<grid, attention_warps * 32, 0, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (p.splits > 1) {
       attention_combine_kernel<<<blocks, 256, 0, stream>>>(p);
@@ -752,5 +825,6 @@ std::tuple<Tensor, Tensor> attention(
 TORCH_LIBRARY_IMPL(FLASHMLA_REMNANT_NAMESPACE, CUDA, m) {
   m.impl("remnant_store_c4", TORCH_FN(store_c4));
   m.impl("remnant_store_fp4", TORCH_FN(store_fp4));
+  m.impl("remnant_store_fp8", TORCH_FN(store_fp8));
   m.impl("remnant_attention", TORCH_FN(attention));
 }

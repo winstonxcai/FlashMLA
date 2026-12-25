@@ -66,7 +66,7 @@ def check_bindings(libraries):
     for index, (library, owner) in enumerate(zip(libraries, owners)):
         torch.ops.load_library(library)
         ops = getattr(torch.ops, owner)
-        for name in ("remnant_store_c4", "remnant_store_fp4", "remnant_attention"):
+        for name in ("remnant_store_c4", "remnant_store_fp4", "remnant_store_fp8", "remnant_attention"):
             assert getattr(ops, name).default._schema.name == f"{owner}::{name}"
             if index == 0:
                 assert not hasattr(getattr(torch.ops, owners[1]), name)

@@ -30,6 +30,8 @@ TORCH_LIBRARY_FRAGMENT(FLASHMLA_REMNANT_NAMESPACE, m) {
       "remnant_store_fp4(Tensor x, Tensor locations, Tensor(a!) cache, int page_size, int keep_count, "
       "Tensor? freqs) -> ()");
   m.def(
+      "remnant_store_fp8(Tensor x, Tensor locations, Tensor(a!) cache, int page_size, int keep_count) -> ()");
+  m.def(
       "remnant_attention(Tensor q, Tensor swa, Tensor swa_ids, Tensor? swa_lengths, Tensor extra_ids, "
       "Tensor? extra_lengths, Tensor extra, Tensor? bitmap, Tensor? scales, Tensor? raw_ids, "
       "Tensor? freqs, Tensor? sink, float scale, int keep_count) -> (Tensor, Tensor)");

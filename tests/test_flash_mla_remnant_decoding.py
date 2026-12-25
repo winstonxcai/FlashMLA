@@ -427,8 +427,8 @@ def test_remnant_decode_cuda_graph_replay(num_heads: int, batch: int):
 
 
 @pytest.mark.parametrize("keep", range(64, 449, 64))
-@pytest.mark.parametrize("fp4", [False, True], ids=["c4", "v41"])
-def test_shared_cache_packed_store_and_attention(keep: int, fp4: bool):
+@pytest.mark.parametrize("fmt", ["c4", "v41-fp4", "v41-fp8"])
+def test_shared_cache_packed_store_and_attention(keep: int, fmt: str):
     # Exact ties in the two models retain opposite ends of the coordinate axis.
     # Two identical keys and one zero SWA key give a 2/3 weight without a sink
     # and 1/2 with a zero-logit sink. Invalid positions must not dilute either.
@@ -440,20 +440,28 @@ def test_shared_cache_packed_store_and_attention(keep: int, fp4: bool):
     source = torch.ones(3, 512, **device_kwargs)
     bitmap = scales = raw = freqs = None
     expected = torch.zeros(512, dtype=torch.float32, **device_kwargs)
-    if fp4:
-        row_bytes = keep//2 + 96
+    if fmt != "c4":
+        fp8 = fmt == "v41-fp8"
+        value_bytes, scale_bytes = (keep, 8) if fp8 else (keep//2, 32)
+        data_bytes = value_bytes + 64
+        row_bytes = data_bytes + scale_bytes
+        store = flash_mla.remnant_store_fp8 if fp8 else flash_mla.remnant_store_fp4
         page = torch.full((1, page_size*row_bytes + 48), 0xee, dtype=torch.uint8, **device_kwargs)
-        flash_mla.remnant_store_fp4(source.bfloat16(), slots, page, page_size, keep)
-        data_bytes = keep//2 + 64
+        store(source.bfloat16(), slots, page, page_size, keep)
         stored = page[0, data_bytes:2*data_bytes]
-        assert stored[:keep//2].eq(0x77).all()
-        mask = stored[keep//2:].reshape(8, 8)
+        # FP8 stores 1 as 256 * 2**-8, and FP4 as 6 * scale.
+        assert stored[:value_bytes].eq(0x78 if fp8 else 0x77).all()
+        mask = stored[value_bytes:].reshape(8, 8)
         assert mask[:keep//64].eq(255).all() and mask[keep//64:].eq(0).all()
         assert page[0, :data_bytes].eq(0xee).all()
         assert page[0, 2*data_bytes:page_size*data_bytes].eq(0xee).all()
         assert page[0, page_size*row_bytes:].eq(0xee).all()
-        ref_scale = torch.tensor(1/6, **device_kwargs).to(torch.float8_e4m3fn).float()
-        expected[:keep] = (6*ref_scale).bfloat16().float()
+        if fp8:
+            assert page[0, page_size*data_bytes + 8:page_size*data_bytes + 16].eq(127 - 8).all()
+            expected[:keep] = 1
+        else:
+            ref_scale = torch.tensor(1/6, **device_kwargs).to(torch.float8_e4m3fn).float()
+            expected[:keep] = (6*ref_scale).bfloat16().float()
         extra = page[:, :page_size*row_bytes].view(1, page_size, 1, row_bytes)
     else:
         extra = torch.full((1, page_size, keep), 0xee, dtype=torch.uint8, **device_kwargs)
@@ -484,7 +492,7 @@ def test_shared_cache_packed_store_and_attention(keep: int, fp4: bool):
     swa_ids = torch.zeros((2,4,1), **integer)[:,::2]
     ids = torch.tensor([1,-1,1,2**31-1,1], **integer).expand(2,2,-1)
     lengths = torch.tensor([[4, 0],[3, 2]], **integer)
-    if not fp4:
+    if fmt == "c4":
         raw = torch.tensor([0,0,0,0,2**31-1], **integer).expand_as(ids)
         # The last selected physical row exists but its RoPE position overflows
         # a 32-bit multiply. It must produce neither a load nor softmax weight.
@@ -587,6 +595,36 @@ def test_shared_cache_v41_post_rope_against_dense_reference():
         prob = torch.softmax(torch.cat((scores, sink[:,None]), dim=1), dim=-1)[:,:-1]
         torch.testing.assert_close(lse[0,:,i], expected_lse, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(out[0,i], (prob @ keys).bfloat16(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("keep", [64, 256, 448])
+def test_shared_cache_fp8_keeps_native_values(keep):
+    # Survivors carry the FP8 values and scales native stores for an unpruned row.
+    torch.manual_seed(227)
+    size, rows = 8, 7
+    x = torch.randn((rows, 512)) * torch.exp2(torch.randint(-24, 9, (rows, 1)).float())
+    x[0, ::2] = 0.5  # exact ties across the cutoff
+    x[1] = 0
+    x = x.bfloat16()
+    tiles = x.float().reshape(rows, 8, 64)
+    exponent = torch.ceil(torch.log2(tiles.abs().amax(-1).double().clamp_min(1e-4) / 448))
+    codes = (tiles / torch.exp2(exponent).float()[:, :, None]).to(torch.float8_e4m3fn)
+    codes = codes.view(torch.uint8).reshape(rows, 512)
+    chosen = x.float().abs().argsort(dim=-1, descending=True, stable=True)[:, :keep]
+    chosen = chosen.sort(-1).values
+    mask = torch.zeros((rows, 512), dtype=torch.bool).scatter_(1, chosen, True)
+    weights = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1])
+    # Eight MSB-first bytes per word, reversed for little-endian uint64 storage.
+    bitmap = (mask.reshape(rows, 8, 8, 8) * weights).sum(-1).flip(-1).reshape(rows, 64)
+
+    page = torch.zeros((1, size * (keep + 72)), dtype=torch.uint8, device="cuda")
+    loc = torch.arange(1, size, device="cuda", dtype=torch.int32)
+    flash_mla.remnant_store_fp8(x.cuda(), loc, page, size, keep)
+    data = page[0, : size * (keep + 64)].view(size, keep + 64)[1:].cpu()
+    scales = page[0, size * (keep + 64) :].view(size, 8)[1:].cpu()
+    assert torch.equal(data[:, :keep], codes.gather(1, chosen))
+    assert torch.equal(data[:, keep:], bitmap.to(torch.uint8))
+    assert torch.equal(scales, (exponent + 127).to(torch.uint8))
 
 
 @pytest.mark.parametrize(
